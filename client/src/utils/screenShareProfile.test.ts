@@ -15,12 +15,13 @@ describe("screen-share publishing policy", () => {
     expect(profile.screenSharePublish.videoCodec).toBe(screenShareLowLatency ? "h264" : "vp9");
   });
 
-  it("defaults to motion and leaves VP9 layering to the SDK", () => {
+  it("defaults to motion and explicitly signals VP9 RID simulcast", () => {
     const profile = resolveScreenSharePublishDefaults({ screenShareQuality: "1080p", screenShareFps: 60 });
     expect(profile.screenShareCapture.contentHint).toBe("motion");
     expect(profile.screenSharePublish.degradationPreference).toBe("maintain-framerate");
-    expect(profile.screenSharePublish.screenShareSimulcastLayers).toBeUndefined();
-    expect(profile.screenSharePublish).not.toHaveProperty("scalabilityMode");
+    expect(profile.screenSharePublish.screenShareSimulcastLayers?.map(layer => layer.height)).toEqual([360, 720]);
+    expect(profile.screenSharePublish.simulcast).toBe(true);
+    expect(profile.screenSharePublish.scalabilityMode).toBe("L1T3");
     expect(profile.screenSharePublish.backupCodec).toEqual({
       codec: "h264", encoding: { maxBitrate: 4_000_000, maxFramerate: 30 },
     });
@@ -77,12 +78,13 @@ describe("screen-share publishing policy", () => {
   it.each([
     ["720p", 1280, 720, [360]],
     ["1080p", 1920, 1080, [360, 720]],
-    ["1440p", 2560, 1440, [720, 1080]],
-    ["4k", 3840, 2160, [720, 1440]],
+    ["1440p", 2560, 1440, [360, 720]],
+    ["4k", 3840, 2160, [360, 720]],
   ] as const)("provides distinct lower layers and bounded overhead for %s", (screenShareQuality, width, height, expectedHeights) => {
     for (const screenShareFps of [15, 30, 60, 120, 240]) {
       const { screenSharePublish } = resolveScreenSharePublishDefaults({ screenShareQuality, screenShareFps, screenShareLowLatency: true });
       const layers = screenSharePublish.screenShareSimulcastLayers!;
+      expect(screenSharePublish.simulcast).toBe(true);
       expect(layers.map(layer => layer.height)).toEqual(expectedHeights);
       expect(layers.length).toBeLessThanOrEqual(2);
       expect(new Set(layers.map(layer => `${layer.width}x${layer.height}`)).size).toBe(layers.length);
@@ -95,6 +97,18 @@ describe("screen-share publishing policy", () => {
         .toBeLessThan(screenSharePublish.screenShareEncoding.maxBitrate);
       expect(screenSharePublish.backupCodec).toBeUndefined();
     }
+  });
+
+  it.each([
+    ["1440p", false], ["1440p", true], ["4k", false], ["4k", true],
+  ] as const)("keeps motion fallback smooth and detail readable for %s, H264=%s", (screenShareQuality, screenShareLowLatency) => {
+    const motion = resolveScreenSharePublishDefaults({ screenShareQuality, screenShareFps: 60, screenShareLowLatency });
+    expect(motion.screenSharePublish.screenShareSimulcastLayers?.map(layer => [layer.height, layer.encoding.maxFramerate, layer.encoding.maxBitrate]))
+      .toEqual([[360, 30, 400_000], [720, 30, 1_500_000]]);
+    const detail = resolveScreenSharePublishDefaults({ screenShareQuality, screenShareFps: 60, screenShareLowLatency, screenShareMode: "detail" });
+    expect(detail.screenSharePublish.screenShareSimulcastLayers?.map(layer => [layer.height, layer.encoding.maxFramerate, layer.encoding.maxBitrate]))
+      .toEqual(screenShareQuality === "1440p" ? [[720, 15, 800_000], [1080, 30, 4_000_000]] : [[720, 15, 800_000], [1440, 30, 5_000_000]]);
+    expect(motion.screenSharePublish.screenShareEncoding).toEqual(detail.screenSharePublish.screenShareEncoding);
   });
 
   it.each([

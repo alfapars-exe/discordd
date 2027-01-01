@@ -1,6 +1,7 @@
 import { Track, type LocalParticipant, type LocalVideoTrack, type TrackPublishOptions } from "livekit-client";
 import { captureAdmissionCurrent, subscribeCaptureAdmission } from "../audio/microphoneAdmission";
 import { privateScreenConstraints, type PrivateScreenQuality, type ScreenMetrics } from "../utils/privateScreenQuality";
+import { livekitScreenShareContentHint } from "../utils/screenShareProfile";
 
 export type ScreenShareUpdate = {
   settings: PrivateScreenQuality;
@@ -30,6 +31,7 @@ export class LiveKitScreenShareUpdater {
   private unsubscribe: () => void;
   private config: ScreenShareUpdate;
   private participant: LocalParticipant;
+  private readonly publicationName: string | undefined;
   readonly track: LocalVideoTrack;
   private scope: () => boolean;
 
@@ -43,6 +45,7 @@ export class LiveKitScreenShareUpdater {
     this.track = track;
     this.scope = scope;
     this.config = initial;
+    this.publicationName = track.publishOptions?.name ?? initial.publish.name;
     this.unsubscribe = subscribeCaptureAdmission(participant, () => this.dispose());
     track.mediaStreamTrack.addEventListener("ended", this.ended);
   }
@@ -69,10 +72,10 @@ export class LiveKitScreenShareUpdater {
     const raw = this.track.mediaStreamTrack;
     const previous = this.config;
     const oldOptions = { ...previous.publish, ...this.track.publishOptions };
-    // SDK-generated L1T3 must not become an explicit request for RID simulcast
-    // on a later VP9 publish. Keep requested and negotiated options separate.
+    // Do not carry SDK-generated scalability modes into a profile that does
+    // not request one (for example, a switch from VP9 to H264).
     if (previous.publish.scalabilityMode === undefined) delete oldOptions.scalabilityMode;
-    const options: TrackPublishOptions = { ...oldOptions, ...next.publish, source: Track.Source.ScreenShare };
+    const options: TrackPublishOptions = { ...oldOptions, ...next.publish, source: Track.Source.ScreenShare, name: this.publicationName };
     if (next.publish.scalabilityMode === undefined) delete options.scalabilityMode;
     const previousHint = raw.contentHint;
     const previousConstraints = raw.getConstraints();
@@ -90,13 +93,13 @@ export class LiveKitScreenShareUpdater {
         unpublished = true;
         await this.participant.unpublishTrack(this.track, false);
         if (!this.current()) { this.dispose(); return false; }
-        raw.contentHint = next.contentHint;
+        raw.contentHint = livekitScreenShareContentHint(options.videoCodec, next.contentHint);
         await this.participant.publishTrack(this.track, options);
         if (!this.current()) { this.dispose(); return false; }
       } else {
         // LiveKit 2.23 uses motion for VP9 screen SVC as a Chromium workaround.
         // Do not undo it when the user changes only the detail profile.
-        raw.contentHint = (this.track.publishOptions?.videoCodec ?? options.videoCodec) === "vp9" ? "motion" : next.contentHint;
+        raw.contentHint = livekitScreenShareContentHint(this.track.publishOptions?.videoCodec ?? options.videoCodec, next.contentHint);
         if (options.degradationPreference) await this.track.setDegradationPreference(options.degradationPreference);
         if (!this.current()) { this.dispose(); return false; }
       }

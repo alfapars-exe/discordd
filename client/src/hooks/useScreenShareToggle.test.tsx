@@ -5,6 +5,7 @@ import type { StoreApi, UseBoundStore } from "zustand";
 import { registerCaptureAdmission } from "../audio/microphoneAdmission";
 import { useVoiceStore } from "../stores/voiceStore";
 import { useScreenShareToggle } from "./useScreenShareToggle";
+import { screenShareSessionId } from "../webrtc/screenShareSession";
 
 type VoiceState = {
   isStreaming: boolean;
@@ -199,6 +200,22 @@ afterEach(async () => {
 });
 
 describe("guild screen-share profile lifecycle", () => {
+  it("tags Windows video and audio with one capture identity, retaining it through profile changes", async () => {
+    h.electron = true;
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0) Electron");
+    const f = fixture(); await tick();
+    const name = f.publications.get(Track.Source.ScreenShare)?.options?.name;
+    expect(screenShareSessionId(name)).not.toBeNull();
+    expect(f.publications.get(Track.Source.ScreenShareAudio)?.options?.name).toBe(name);
+    change({ screenShareQuality: "720p", screenShareFps: 30 }); await tick(350);
+    expect(f.publications.get(Track.Source.ScreenShare)?.options?.name).toBe(name);
+    expect(f.publications.get(Track.Source.ScreenShareAudio)?.options?.name).toBe(name);
+    change({ isStreaming: false }); await tick();
+    change({ isStreaming: true }); await tick();
+    const next = f.publications.get(Track.Source.ScreenShare)?.options?.name;
+    expect(screenShareSessionId(next)).not.toBeNull(); expect(next).not.toBe(name);
+  });
+
   it.each(["stop", "channel", "unmount"])("does not revive native capture after %s during a quality restart", async retirement => {
     h.capacitor = true;
     h.token.mockResolvedValue({ success: true, data: { url: "wss://media", token: "token" } });

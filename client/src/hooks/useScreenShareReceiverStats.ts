@@ -1,325 +1,266 @@
-/**
- * useScreenShareReceiverStats — periodic viewer-side telemetry for
- * every remote screen share subscription.
- *
- * Phase 2b of the screen-share quality plan. Phase 2a (publisher
- * stats) answers "what did MY encoder say?" but a sender-only view
- * misses the part the user actually complains about: "the share I'm
- * WATCHING looks bad". Bandwidth at the publisher can be fine while
- * the network path to one specific viewer drops 30 % of packets — only
- * the viewer's RTCRtpReceiver sees that.
- *
- * What we capture per remote screen share, per sample:
- *   - kbps                  (delta bytesReceived * 8 / interval_s)
- *   - fps                   (delta framesDecoded / interval_s)
- *   - framesDropped         (delta — viewer-side decode/render drops)
- *   - frameWidth / frameHeight  (current simulcast layer the SFU sent)
- *   - freezeCount / freezeMs    (deltas — visible stutters)
- *   - pauseCount / pauseMs      (deltas — adaptiveStream pause/resume)
- *   - jitterBufferDelayMs       (avg = delay / emittedCount, ms)
- *   - packetLossPct             (delta packetsLost / (lost + received))
- *   - nackDelta / firDelta / pliDelta  (viewer-initiated retransmit asks)
- *
- * Attribution: each log row carries `publisherId` and `publisherName`
- * so an admin can join publisher events (Phase 2a) with viewer events
- * (this) on a single share session and answer "did the publisher see
- * the same drop?"
- *
- * Log volume: 1 row per subscribed remote screen-share per 10 s.
- * Worst-case server-wide upper bound: N shares × M viewers × 6/min.
- * At today's scale (~10 active users, ≤2 concurrent shares) this is
- * ~12 rows/min total. We add explicit gating (only when track is
- * actually subscribed AND not paused via adaptiveStream) so dynacast
- * idleness doesn't generate noise.
- *
- * Lifecycle: subscribes to TrackSubscribed/Unsubscribed/Disconnected
- * so the polling set tracks reality without us having to re-scan
- * remoteParticipants every cycle.
- */
-
 import { useEffect } from "react";
-import {
-  RoomEvent,
-  Track,
-  type RemoteParticipant,
-  type RemoteTrack,
-  type RemoteTrackPublication,
-  type RemoteVideoTrack,
-  type Room,
-} from "livekit-client";
-
+import { ConnectionState, RoomEvent, Track, type Participant, type TrackPublication, type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication, type RemoteVideoTrack, type Room } from "livekit-client";
 import { logOptionalTelemetry } from "../api/clientLog";
+import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 import { useVoiceStore } from "../stores/voiceStore";
 import { resolveUserId } from "../utils/constants";
 import type { ScreenShareQualityGrade } from "../stores/slices/voiceScreenShareSlice";
-import {
-  captureReceiverBaseline,
-  calculateReceiverDeltas,
-  type ReceiverStatsBaseline as Baseline,
-  type ReceiverStatsSnapshot as InboundRtpSnapshot,
-} from "./screenShareReceiverSample";
+import { recordScreenShareDiagnostic } from "../webrtc/screenShareDiagnostics";
+import { getVideoVisibilityDiagnostics, setScreenShareDeliveryCap } from "../video/videoVisibilityCoordinator";
+import { getVideoPresentationDiagnostics } from "../video/videoPresentationDiagnostics";
+import { captureReceiverBaseline, calculateReceiverDeltas, receiverCountersReset, summariseReceiverReport, type ReceiverStatsBaseline } from "./screenShareReceiverSample";
 
-/**
- * Map this-window stats to a coarse quality grade for the per-panel
- * badge. Thresholds are intentionally generous on the "fair" side so
- * normal congestion blips don't paint everything red.
- *
- *   - poor: any of {packetLoss > 3%, freezeMs > 500, kbps < 200, fps < 5}
- *   - fair: any of {packetLoss > 1%, freezeMs > 100, kbps < 800, fps < 15}
- *   - good: otherwise
- *
- * fps + kbps are window deltas so the grade reacts within one cycle.
- */
-function computeGrade(args: {
-  packetLossPct: number;
-  freezeMs: number;
-  kbps: number;
-  fps: number;
+const SAMPLE_INTERVAL_MS = 1000;
+const TELEMETRY_INTERVAL_MS = 10_000;
+type Baseline = {
+  track: RemoteVideoTrack;
+  raw: MediaStreamTrack;
+  receiver: RTCRtpReceiver;
+  reportIdentity: string;
+  visibilityGeneration: string;
+  counters: ReceiverStatsBaseline;
+  telemetry: ReceiverStatsBaseline;
+  presentationGeneration?: number;
+  presentedFrames?: number;
+  decodeStallMs: number;
+  presentationStallMs: number;
+};
+type Outage = {
+  track: RemoteVideoTrack;
+  raw: MediaStreamTrack;
+  receiver: RTCRtpReceiver;
+  visibilityGeneration: string;
+  lastSampleAt: number;
+  lastTelemetryAt: number;
+  transportMutedMs: number;
+  transportMutedSince?: number;
+  streamPausedMs: number;
+  streamPausedSince?: number;
+  deliveryCapActive: boolean;
+  deliveryRecoverySince?: number;
+  cleanup: () => void;
+};
+
+/** Low traffic is normal on a static screen. Only actual loss, freeze/drop or
+ * downstream progress failures affect the quality badge. */
+export function receiverQualityGrade({ packetLossPct, freezeMs, dDecoded, dDropped, decodeStallMs, presentationStallMs, transportMutedMs = 0, streamPausedMs = 0 }: {
+  packetLossPct: number; freezeMs: number; dDecoded: number; dDropped: number; decodeStallMs: number; presentationStallMs: number;
+  transportMutedMs?: number;
+  streamPausedMs?: number;
 }): ScreenShareQualityGrade {
-  const { packetLossPct, freezeMs, kbps, fps } = args;
-  if (packetLossPct > 3 || freezeMs > 500 || kbps < 200 || fps < 5) return "poor";
-  if (packetLossPct > 1 || freezeMs > 100 || kbps < 800 || fps < 15) return "fair";
+  const dropRatio = dDecoded + dDropped > 0 ? dDropped / (dDecoded + dDropped) : 0;
+  if (packetLossPct > 3 || freezeMs > 500 || dropRatio > 0.1 || decodeStallMs >= 2000 || presentationStallMs >= 2000 || transportMutedMs >= 2000 || streamPausedMs >= 2000) return "poor";
+  if (packetLossPct > 1 || freezeMs > 100 || dropRatio > 0.03) return "fair";
   return "good";
 }
 
-const STATS_INTERVAL_MS = 10_000;
-
-function summariseInbound(report: RTCStatsReport): InboundRtpSnapshot {
-  // Walk every inbound-rtp video stat. With dynacast/adaptiveStream the
-  // viewer typically subscribes to exactly one simulcast layer at a
-  // time, so there's usually only one entry — but we still sum/last-write
-  // defensively in case the SDK ever switches layers mid-poll.
-  const acc: InboundRtpSnapshot = {
-    timestamp: 0,
-    bytesReceived: 0,
-    framesDecoded: 0,
-    framesDropped: 0,
-    freezeCount: 0,
-    totalFreezesDuration: 0,
-    pauseCount: 0,
-    totalPausesDuration: 0,
-    jitterBufferDelay: 0,
-    jitterBufferEmittedCount: 0,
-    packetsLost: 0,
-    packetsReceived: 0,
-    nackCount: 0,
-    firCount: 0,
-    pliCount: 0,
-    frameWidth: 0,
-    frameHeight: 0,
-  };
-  report.forEach((stat) => {
-    const s = stat as unknown as {
-      type?: string;
-      kind?: string;
-      bytesReceived?: number;
-      framesDecoded?: number;
-      framesDropped?: number;
-      freezeCount?: number;
-      totalFreezesDuration?: number;
-      pauseCount?: number;
-      totalPausesDuration?: number;
-      jitterBufferDelay?: number;
-      jitterBufferEmittedCount?: number;
-      packetsLost?: number;
-      packetsReceived?: number;
-      nackCount?: number;
-      firCount?: number;
-      pliCount?: number;
-      frameWidth?: number;
-      frameHeight?: number;
-    };
-    if (s.type !== "inbound-rtp" || s.kind !== "video") return;
-    acc.bytesReceived += s.bytesReceived ?? 0;
-    acc.framesDecoded += s.framesDecoded ?? 0;
-    acc.framesDropped += s.framesDropped ?? 0;
-    acc.freezeCount += s.freezeCount ?? 0;
-    acc.totalFreezesDuration += s.totalFreezesDuration ?? 0;
-    acc.pauseCount += s.pauseCount ?? 0;
-    acc.totalPausesDuration += s.totalPausesDuration ?? 0;
-    acc.jitterBufferDelay += s.jitterBufferDelay ?? 0;
-    acc.jitterBufferEmittedCount += s.jitterBufferEmittedCount ?? 0;
-    acc.packetsLost += s.packetsLost ?? 0;
-    acc.packetsReceived += s.packetsReceived ?? 0;
-    acc.nackCount += s.nackCount ?? 0;
-    acc.firCount += s.firCount ?? 0;
-    acc.pliCount += s.pliCount ?? 0;
-    // Take the most recent layer's frame size — adaptiveStream may
-    // switch layers; the latest tells us what the viewer sees now.
-    if (s.frameWidth && s.frameHeight) {
-      acc.frameWidth = s.frameWidth;
-      acc.frameHeight = s.frameHeight;
-    }
-  });
-  return acc;
+function visibility(publication: RemoteTrackPublication, track: RemoteVideoTrack) {
+  const presentation = getVideoPresentationDiagnostics(publication, track.mediaStreamTrack);
+  const coordinated = getVideoVisibilityDiagnostics(publication);
+  return { ...presentation, visible: coordinated ? coordinated.visible : presentation.visible,
+    visibilityGeneration: `${coordinated?.visibilityGeneration ?? "adaptive"}:${presentation.visibilityGeneration}` };
 }
 
-type TrackKey = string; // `${publisherIdentity}::${trackSid}`
-
-/** Stable key for the baseline map — survives layer switches. */
-function keyFor(participant: RemoteParticipant, publication: RemoteTrackPublication): TrackKey {
-  return `${participant.identity}::${publication.trackSid}`;
-}
-
-/** Pull the underlying RTCRtpReceiver off a LiveKit RemoteVideoTrack. */
-function getReceiver(track: RemoteVideoTrack): RTCRtpReceiver | undefined {
-  // The SDK exposes `receiver` on the wrapper but doesn't put it in the
-  // public type. Same `as any` pattern used in useAudioPlayoutTuning.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (track as any).receiver as RTCRtpReceiver | undefined;
-}
-
+/** One-second local samples; consent-gated remote summaries remain ten seconds. */
 export function useScreenShareReceiverStats(room: Room): void {
   useEffect(() => {
-    // Delta samples belong to one room and persist across its timer ticks.
-    const baselines = new Map<TrackKey, Baseline>();
-    const sampling = new Map<TrackKey, symbol>();
+    const baselines = new Map<RemoteTrackPublication, Baseline>();
+    const sampling = new Map<RemoteTrackPublication, symbol>();
+    const outages = new Map<RemoteTrackPublication, Outage>();
+    const sampleOwners = new Map<RemoteTrackPublication, RemoteParticipant>();
+    const auth = getAuthSessionSnapshot();
     let cancelled = false;
 
-    async function sampleOne(
-      participant: RemoteParticipant,
-      publication: RemoteTrackPublication,
-    ): Promise<void> {
-      if (cancelled) return;
-      if (publication.source !== Track.Source.ScreenShare) return;
-      if (!publication.isSubscribed) return;
+    function reset(publication: RemoteTrackPublication, participant: RemoteParticipant) {
+      sampling.delete(publication);
+      sampleOwners.delete(publication);
+      const outage = outages.get(publication);
+      if (outage?.deliveryCapActive) setScreenShareDeliveryCap(publication, null);
+      outage?.cleanup();
+      const hadOutage = outages.delete(publication);
+      if ((baselines.delete(publication) || hadOutage) && publication.source === Track.Source.ScreenShare) {
+        useVoiceStore.getState().clearScreenShareQualityGrade(resolveUserId(participant.identity));
+      }
+    }
+    function attached(participant: RemoteParticipant, publication: RemoteTrackPublication, track: RemoteVideoTrack) {
+      const currentAuth = getAuthSessionSnapshot();
+      return !cancelled && auth.ownerId === currentAuth.ownerId && auth.generation === currentAuth.generation
+        && room.state === ConnectionState.Connected && room.remoteParticipants.get(participant.identity) === participant
+        && participant.trackPublications.get(publication.trackSid) === publication && publication.track === track;
+    }
+    function active(participant: RemoteParticipant, publication: RemoteTrackPublication, track: RemoteVideoTrack) {
+      const raw = track.mediaStreamTrack;
+      return attached(participant, publication, track) && publication.isSubscribed && publication.isEnabled !== false
+        && !publication.isMuted && !track.isMuted && raw.readyState !== "ended" && raw.enabled !== false
+        && visibility(publication, track).visible;
+    }
+    function reconcileDeliveryCap(publication: RemoteTrackPublication, outage: Outage, grade: ScreenShareQualityGrade | undefined, now: number) {
+      if (grade === "poor") {
+        outage.deliveryRecoverySince = undefined;
+        if (!outage.deliveryCapActive && setScreenShareDeliveryCap(publication, { width: 1280, height: 720, fps: 30 })) outage.deliveryCapActive = true;
+        return;
+      }
+      if (!outage.deliveryCapActive) return;
+      if (grade !== "good") { outage.deliveryRecoverySince = undefined; return; }
+      outage.deliveryRecoverySince ??= now;
+      if (now - outage.deliveryRecoverySince >= 10_000) {
+        setScreenShareDeliveryCap(publication, null);
+        outage.deliveryCapActive = false;
+        outage.deliveryRecoverySince = undefined;
+      }
+    }
 
+    async function sampleOne(participant: RemoteParticipant, publication: RemoteTrackPublication) {
+      if (cancelled || publication.source !== Track.Source.ScreenShare) return;
       const track = publication.track as RemoteVideoTrack | undefined;
-      if (!track) return;
-
-      const receiver = getReceiver(track);
-      if (!receiver) return;
-      const key = keyFor(participant, publication);
-      if (sampling.has(key)) return;
-      const sample = Symbol();
-      sampling.set(key, sample);
-
-      let report: RTCStatsReport;
+      if (!track || !active(participant, publication, track)) { reset(publication, participant); return; }
+      const receiver = track.receiver;
+      if (!receiver) { reset(publication, participant); return; }
+      if (sampling.has(publication)) return;
+      const raw = track.mediaStreamTrack;
+      const token = Symbol();
+      sampling.set(publication, token);
+      sampleOwners.set(publication, participant);
+      let report: RTCStatsReport | undefined;
       try {
-        report = await receiver.getStats();
-        if (cancelled || sampling.get(key) !== sample || publication.track !== track || !publication.isSubscribed) return;
-      } catch (err) {
-        if (!cancelled && sampling.get(key) === sample) console.warn("[screen-share-receiver-stats] getStats failed:", err);
-        return;
-      } finally {
-        if (sampling.get(key) === sample) sampling.delete(key);
+        try { report = await receiver.getStats(); } catch { /* Transport status remains meaningful when stats are unavailable. */ }
+        if (sampling.get(publication) !== token || !active(participant, publication, track) || track.mediaStreamTrack !== raw || track.receiver !== receiver) return;
       }
+      finally { if (sampling.get(publication) === token) sampling.delete(publication); }
 
-      const now = Date.now();
-      const snap = summariseInbound(report);
-      const prev = baselines.get(key);
-
-      // First sample for this (publisher, track) → baseline only. Same
-      // reasoning as the publisher hook: cumulative-vs-delta confusion
-      // would report the entire publish-lifetime bitrate as "current".
-      if (!prev) {
-        baselines.set(key, captureReceiverBaseline(snap, now));
-        return;
+      const now = performance.now();
+      const presented = visibility(publication, track);
+      let outage = outages.get(publication);
+      const sameOutage = outage?.track === track && outage.raw === raw && outage.receiver === receiver && outage.visibilityGeneration === presented.visibilityGeneration;
+      if (outage && sameOutage && now <= outage.lastSampleAt) return;
+      if (outage && sameOutage && now - outage.lastSampleAt > SAMPLE_INTERVAL_MS * 3) { reset(publication, participant); return; }
+      if (!outage || !sameOutage) {
+        if (outage?.deliveryCapActive) setScreenShareDeliveryCap(publication, null);
+        outage?.cleanup(); baselines.delete(publication);
+        const unmuted = () => { const current = outages.get(publication); if (current?.raw === raw) { current.transportMutedSince = undefined; current.transportMutedMs = 0; } };
+        raw.addEventListener?.("unmute", unmuted);
+        outage = { track, raw, receiver, visibilityGeneration: presented.visibilityGeneration, lastSampleAt: now, lastTelemetryAt: now,
+          transportMutedMs: 0, streamPausedMs: 0, deliveryCapActive: false,
+          cleanup: () => raw.removeEventListener?.("unmute", unmuted) };
+        outages.set(publication, outage);
       }
-
-      const dtSec = (now - prev.timestamp) / 1000;
-      if (dtSec <= 0) return;
-
-      const { dBytes, dDecoded, dDropped, dFreezeCount, dFreezeMs, dPauseCount, dPauseMs, jitterBufferDelayMs, packetLossPct, dNack, dFir, dPli } = calculateReceiverDeltas(snap, prev);
-
-      // Update baseline BEFORE the (potentially slow) log call.
-      baselines.set(key, captureReceiverBaseline(snap, now));
-
-      const kbps = Math.round((dBytes * 8) / dtSec / 1000);
-      const fps = Math.round(dDecoded / dtSec);
-
-      const quality = computeGrade({ packetLossPct, freezeMs: dFreezeMs, kbps, fps });
-      // Resolve the iOS native sub-participant identity ("<user>_ss") back to
-      // the real user ID so the badge on ScreenSharePanel (which uses
-      // resolveUserId) reads the same key the panel rendered for.
+      const intervalMs = now - outage.lastSampleAt;
+      outage.lastSampleAt = now;
+      const streamPaused = track.streamState === Track.StreamState.Paused;
+      outage.transportMutedSince = raw.muted ? outage.transportMutedSince ?? now : undefined;
+      outage.streamPausedSince = streamPaused ? outage.streamPausedSince ?? now : undefined;
+      outage.transportMutedMs = outage.transportMutedSince === undefined ? 0 : now - outage.transportMutedSince;
+      outage.streamPausedMs = outage.streamPausedSince === undefined ? 0 : now - outage.streamPausedSince;
       const realUserId = resolveUserId(participant.identity);
-      useVoiceStore.getState().setScreenShareQualityGrade(realUserId, quality);
-      // Append to the rolling history so the tooltip can show "was this
-      // always poor, or did it just dip?". Window eviction happens inside
-      // the store setter — see SCREEN_SHARE_HISTORY_WINDOW_MS.
-      useVoiceStore.getState().pushScreenShareQualityHistoryPoint(realUserId, {
-        t: now,
-        grade: quality,
-        kbps,
-      });
-
-      logOptionalTelemetry("screen_share_receiver_stats", {
-        publisherId: participant.identity,
-        publisherName: participant.name || participant.identity,
-        trackSid: publication.trackSid,
-        intervalSec: Math.round(dtSec),
-        kbps,
-        fps,
-        frameWidth: snap.frameWidth,
-        frameHeight: snap.frameHeight,
-        framesDropped: dDropped,
-        freezeCount: dFreezeCount,
-        freezeMs: Math.round(dFreezeMs),
-        pauseCount: dPauseCount,
-        pauseMs: Math.round(dPauseMs),
-        jitterBufferDelayMs,
-        packetLossPct,
-        nackDelta: dNack,
-        firDelta: dFir,
-        pliDelta: dPli,
-        quality,
-      });
-    }
-
-    function sampleAll(): void {
-      room.remoteParticipants.forEach((participant) => {
-        participant.trackPublications.forEach((pub) => {
-          void sampleOne(participant, pub as RemoteTrackPublication);
-        });
-      });
-    }
-
-    function handleUnsubscribed(
-      _track: RemoteTrack,
-      publication: RemoteTrackPublication,
-      participant: RemoteParticipant,
-    ): void {
-      // Drop the baseline so a future re-subscribe starts fresh (avoids a
-      // delta spike when the user re-opens a tab that triggered a layer
-      // unsubscribe). Also drop the cached quality grade so the panel
-      // badge fades back to neutral instead of showing a stale red dot.
-      const key = keyFor(participant, publication);
-      sampling.delete(key);
-      baselines.delete(key);
-      if (publication.source === Track.Source.ScreenShare) {
-        useVoiceStore.getState().clearScreenShareQualityGrade(
-          resolveUserId(participant.identity),
-        );
+      const snap = report ? summariseReceiverReport(report) : null;
+      if (!snap) {
+        // Do not turn missing RTP into invented zero FPS/bitrate, or discard
+        // a real visible transport outage before the first packet has arrived.
+        baselines.delete(publication);
+        const grade = outage.transportMutedMs >= 2000 || outage.streamPausedMs >= 2000 ? "poor" : undefined;
+        reconcileDeliveryCap(publication, outage, grade, now);
+        if (grade) useVoiceStore.getState().setScreenShareQualityGrade(realUserId, grade);
+        else useVoiceStore.getState().clearScreenShareQualityGrade(realUserId);
+        const status = { statsUnavailable: true, transportMuted: raw.muted, transportMutedMs: outage.transportMutedMs, streamPaused, streamPausedMs: outage.streamPausedMs };
+        recordScreenShareDiagnostic({ direction: "receiver", trackSid: publication.trackSid, timestamp: now, intervalMs, visible: true, ...status, grade });
+        if (now - outage.lastTelemetryAt >= TELEMETRY_INTERVAL_MS) {
+          void logOptionalTelemetry("screen_share_receiver_stats", { publisherId: participant.identity, trackSid: publication.trackSid,
+            intervalSec: Math.round((now - outage.lastTelemetryAt) / 1000), ...status, quality: grade });
+          outage.lastTelemetryAt = now;
+        }
+        return;
       }
-    }
-
-    function handleDisconnected(participant: RemoteParticipant): void {
-      // Walk our baselines and drop any for this participant. A bit O(N)
-      // but the map size is bounded by active share count, which is small.
-      const prefix = `${participant.identity}::`;
-      for (const key of sampling.keys()) {
-        if (key.startsWith(prefix)) sampling.delete(key);
+      const previous = baselines.get(publication);
+      if (!previous || previous.track !== track || previous.raw !== raw || previous.receiver !== receiver
+        || previous.reportIdentity !== snap.reportIdentity || previous.visibilityGeneration !== presented.visibilityGeneration || receiverCountersReset(snap, previous.counters)) {
+        const counters = captureReceiverBaseline(snap, now);
+        baselines.set(publication, { track, raw, receiver, reportIdentity: snap.reportIdentity, visibilityGeneration: presented.visibilityGeneration, counters, telemetry: counters,
+          presentationGeneration: presented.presentationGeneration, presentedFrames: presented.presentedFrames,
+          decodeStallMs: 0, presentationStallMs: 0 });
+        return;
       }
-      for (const key of baselines.keys()) {
-        if (key.startsWith(prefix)) baselines.delete(key);
-      }
-      useVoiceStore.getState().clearScreenShareQualityGrade(
-        resolveUserId(participant.identity),
-      );
+      if (intervalMs <= 0) return;
+      const delta = calculateReceiverDeltas(snap, previous.counters);
+      const presentedDelta = presented.presentationGeneration !== undefined && presented.presentationGeneration === previous.presentationGeneration
+        && presented.presentedFrames !== undefined && previous.presentedFrames !== undefined && presented.presentedFrames >= previous.presentedFrames
+        ? presented.presentedFrames - previous.presentedFrames : undefined;
+      previous.decodeStallMs = delta.dReceived !== undefined && delta.dReceived > 0 && delta.dDecoded === 0 ? previous.decodeStallMs + intervalMs : 0;
+      previous.presentationStallMs = delta.dDecoded > 0 && presentedDelta === 0 ? previous.presentationStallMs + intervalMs : 0;
+      const grade = receiverQualityGrade({ ...delta, freezeMs: delta.dFreezeMs, decodeStallMs: previous.decodeStallMs, presentationStallMs: previous.presentationStallMs, transportMutedMs: outage.transportMutedMs, streamPausedMs: outage.streamPausedMs });
+      reconcileDeliveryCap(publication, outage, grade, now);
+      const kbps = Math.round(delta.dBytes * 8 / intervalMs);
+      const fps = Math.round(delta.dDecoded * 1000 / intervalMs);
+      useVoiceStore.getState().setScreenShareQualityGrade(realUserId, grade);
+      recordScreenShareDiagnostic({ direction: "receiver", trackSid: publication.trackSid, timestamp: now, intervalMs, visible: true,
+        statsUnavailable: false, transportMuted: raw.muted, transportMutedMs: outage.transportMutedMs,
+        streamPaused, streamPausedMs: outage.streamPausedMs,
+        kbps, fps, frameWidth: snap.frameWidth, frameHeight: snap.frameHeight, framesDecoded: delta.dDecoded, framesReceived: delta.dReceived,
+        framesDropped: delta.dDropped, freezeCount: delta.dFreezeCount, freezeMs: delta.dFreezeMs, pauseCount: delta.dPauseCount, pauseMs: delta.dPauseMs,
+        jitterBufferDelayMs: delta.jitterBufferDelayMs, packetLossPct: delta.packetLossPct, nackDelta: delta.dNack, firDelta: delta.dFir, pliDelta: delta.dPli,
+        decodeMsPerFrame: delta.decodeMsPerFrame, presentedFrames: presentedDelta, presentedFps: presentedDelta === undefined ? undefined : Math.round(presentedDelta * 1000 / intervalMs),
+        mediaRttMs: snap.mediaRttMs, candidateProtocol: snap.candidateProtocol, candidateType: snap.candidateType, grade,
+        inboundProgress: delta.dBytes > 0, decodedProgress: delta.dDecoded > 0, presentedProgress: presentedDelta === undefined ? undefined : presentedDelta > 0 });
+      previous.counters = captureReceiverBaseline(snap, now);
+      previous.presentationGeneration = presented.presentationGeneration;
+      previous.presentedFrames = presented.presentedFrames;
+
+      const telemetryIntervalMs = now - previous.telemetry.timestamp;
+      if (telemetryIntervalMs < TELEMETRY_INTERVAL_MS || now - outage.lastTelemetryAt < TELEMETRY_INTERVAL_MS) return;
+      const summary = calculateReceiverDeltas(snap, previous.telemetry);
+      previous.telemetry = captureReceiverBaseline(snap, now);
+      outage.lastTelemetryAt = now;
+      const summaryKbps = Math.round(summary.dBytes * 8 / telemetryIntervalMs);
+      const summaryGrade = receiverQualityGrade({ ...summary, freezeMs: summary.dFreezeMs, decodeStallMs: previous.decodeStallMs, presentationStallMs: previous.presentationStallMs, transportMutedMs: outage.transportMutedMs, streamPausedMs: outage.streamPausedMs });
+      useVoiceStore.getState().pushScreenShareQualityHistoryPoint(realUserId, { t: Date.now(), grade: summaryGrade, kbps: summaryKbps });
+      void logOptionalTelemetry("screen_share_receiver_stats", {
+        publisherId: participant.identity, publisherName: participant.name || participant.identity, trackSid: publication.trackSid,
+        intervalSec: Math.round(telemetryIntervalMs / 1000), kbps: summaryKbps, fps: Math.round(summary.dDecoded * 1000 / telemetryIntervalMs),
+        frameWidth: snap.frameWidth, frameHeight: snap.frameHeight, framesDropped: summary.dDropped, freezeCount: summary.dFreezeCount,
+        freezeMs: Math.round(summary.dFreezeMs), pauseCount: summary.dPauseCount, pauseMs: Math.round(summary.dPauseMs), jitterBufferDelayMs: summary.jitterBufferDelayMs,
+        packetLossPct: summary.packetLossPct, nackDelta: summary.dNack, firDelta: summary.dFir, pliDelta: summary.dPli, quality: summaryGrade,
+        decodeMsPerFrame: summary.decodeMsPerFrame, mediaRttMs: snap.mediaRttMs, candidateProtocol: snap.candidateProtocol, candidateType: snap.candidateType,
+        transportMuted: raw.muted,
+        streamPaused,
+        statsUnavailable: false,
+      });
     }
-
-    room.on(RoomEvent.TrackUnsubscribed, handleUnsubscribed);
-    room.on(RoomEvent.ParticipantDisconnected, handleDisconnected);
-
+    function sampleAll() { room.remoteParticipants.forEach(participant => participant.trackPublications.forEach(publication => { void sampleOne(participant, publication); })); }
+    function unsubscribed(_track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) { reset(publication, participant); }
+    function disconnected(participant: RemoteParticipant) {
+      for (const [publication, owner] of sampleOwners) if (owner === participant) reset(publication, participant);
+      useVoiceStore.getState().clearScreenShareQualityGrade(resolveUserId(participant.identity));
+    }
+    function trackChanged(publication: TrackPublication, participant: Participant) {
+      if (publication.isLocal || participant.isLocal) return;
+      const remote = room.remoteParticipants.get(participant.identity);
+      if (remote === participant) reset(publication as RemoteTrackPublication, remote);
+    }
+    function connectionChanged() {
+      for (const [publication, participant] of sampleOwners) reset(publication, participant);
+      sampling.clear(); baselines.clear(); sampleOwners.clear(); outages.clear();
+    }
+    function streamChanged(publication: RemoteTrackPublication, state: Track.StreamState) {
+      const outage = outages.get(publication);
+      if (outage && state === Track.StreamState.Active) { outage.streamPausedSince = undefined; outage.streamPausedMs = 0; }
+    }
+    room.on(RoomEvent.TrackUnsubscribed, unsubscribed);
+    room.on(RoomEvent.ParticipantDisconnected, disconnected);
+    room.on(RoomEvent.TrackMuted, trackChanged);
+    room.on(RoomEvent.TrackUnmuted, trackChanged);
+    room.on(RoomEvent.TrackStreamStateChanged, streamChanged);
+    room.on(RoomEvent.ConnectionStateChanged, connectionChanged);
+    const offAuthOwner = subscribeAuthOwnerChanges(connectionChanged);
+    const offAuthGeneration = subscribeAuthGenerationChanges(connectionChanged);
     sampleAll();
-    const handle = setInterval(sampleAll, STATS_INTERVAL_MS);
-
+    const handle = setInterval(sampleAll, SAMPLE_INTERVAL_MS);
     return () => {
-      cancelled = true;
-      clearInterval(handle);
-      room.off(RoomEvent.TrackUnsubscribed, handleUnsubscribed);
-      room.off(RoomEvent.ParticipantDisconnected, handleDisconnected);
-      baselines.clear();
+      cancelled = true; clearInterval(handle); connectionChanged(); offAuthOwner(); offAuthGeneration();
+      room.off(RoomEvent.TrackUnsubscribed, unsubscribed);
+      room.off(RoomEvent.ParticipantDisconnected, disconnected);
+      room.off(RoomEvent.TrackMuted, trackChanged);
+      room.off(RoomEvent.TrackUnmuted, trackChanged);
+      room.off(RoomEvent.TrackStreamStateChanged, streamChanged);
+      room.off(RoomEvent.ConnectionStateChanged, connectionChanged);
     };
   }, [room]);
 }

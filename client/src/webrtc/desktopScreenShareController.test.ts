@@ -1,13 +1,14 @@
 import { expect, it, vi } from "vitest";
 import type { LocalParticipant, LocalTrackPublication } from "livekit-client";
 import { createDesktopScreenShareController } from "./desktopScreenShareController";
+import type { ScreenShareProfileSettings } from "../utils/screenShareProfile";
 
 function publication(stream: string) {
   const track = { mediaStreamTrack: { enabled: true }, stop: vi.fn() };
   return { track, options: { stream } } as unknown as LocalTrackPublication;
 }
 
-function harness() {
+function harness(settings: Partial<ScreenShareProfileSettings> = {}) {
   const owned = publication("owned"), foreign = publication("foreign");
   const participant = {
     setScreenShareEnabled: vi.fn(async () => owned),
@@ -16,7 +17,7 @@ function harness() {
   };
   const operations = {
     localParticipant: participant as unknown as LocalParticipant,
-    getSettings: () => ({ screenShareQuality: "1080p", screenShareFps: 60, screenShareAudio: false }),
+    getSettings: () => ({ screenShareQuality: "1080p", screenShareFps: 60, screenShareAudio: false, ...settings }),
     getDisplay: () => null,
     isMobileBrowser: () => false, canBrowserScreenShare: () => true,
     ownPublishedShare: vi.fn(() => true), startAudio: vi.fn(async () => null),
@@ -25,6 +26,18 @@ function harness() {
   };
   return { owned, foreign, participant, operations, controller: createDesktopScreenShareController(operations) };
 }
+
+it.each([
+  ["browser", false], ["browser", true], ["electron-audio", false], ["electron-audio", true],
+] as const)("keeps the LiveKit capture hint compatible for %s, H264=%s", async (branch, screenShareLowLatency) => {
+  const h = harness({ screenShareMode: "detail", screenShareLowLatency });
+  await h.controller.start(branch, "1080p", 60, "owned", 0, false, () => false);
+  expect(h.participant.setScreenShareEnabled).toHaveBeenCalledWith(true,
+    expect.objectContaining({ contentHint: screenShareLowLatency ? "detail" : "motion" }),
+    expect.objectContaining({ videoCodec: screenShareLowLatency ? "h264" : "vp9", simulcast: true, degradationPreference: "maintain-resolution" }));
+  expect(h.operations.ownPublishedShare).toHaveBeenCalledWith("1080p", 60,
+    expect.objectContaining({ screenShareCapture: { contentHint: "detail" } }), expect.any(Function));
+});
 
 it("retires only this capture's stream after a cancelled picker", async () => {
   const h = harness();

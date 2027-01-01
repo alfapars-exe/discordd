@@ -50,7 +50,7 @@ function ScreenSharePublisherWarning() {
     {
       defaultValue:
         reason === "cpu"
-          ? "Düşük Gecikme Modu'nu aç (codec'i H264'e geçirir, donanım encode kullanır)."
+          ? "Düşük Gecikme Modu'nu (H264) dene. Donanım hızlandırması cihazına bağlıdır; çözünürlüğü veya FPS'i azaltmak da yardımcı olabilir."
           : "Çözünürlüğü veya FPS'i düşürmeyi dene.",
     },
   );

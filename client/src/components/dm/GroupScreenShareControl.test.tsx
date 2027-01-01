@@ -15,6 +15,30 @@ it("updates current publishing quality with device preferences and leaves the pi
 it.each(["account","membership"])("stops a late picker after %s changes without publishing",async kind=>{const f=fixture();let finish!:(tracks:LocalVideoTrack[])=>void;f.participant.createScreenTracks.mockReturnValueOnce(new Promise(done=>{finish=done;}));render(<GroupScreenShareControl room={f.room} groupId="group" keyEpoch={1}/>);fireEvent.click(screen.getByRole("button",{name:"screenShare"}));act(()=>{if(kind==="account")publishAuthGenerationChange(2);else useGroupDMStore.setState({groups:[{id:"group",key_epoch:2} as never]});});await act(async()=>{finish([f.track]);});expect(f.raw.stop).toHaveBeenCalled();expect(f.participant.publishTrack).not.toHaveBeenCalled();});
 it("does not capture if current room admission closes before the click",()=>{const f=fixture();render(<GroupScreenShareControl room={f.room} groupId="group" keyEpoch={1}/>);act(()=>f.admission.close());fireEvent.click(screen.getByRole("button",{name:"screenShare"}));expect(f.participant.createScreenTracks).not.toHaveBeenCalled();});
 
+it.each([false, true])("preserves initial detail priority and requested resolution/FPS with low latency %s", async screenShareLowLatency => {
+  useVoiceStore.setState({ screenShareQuality: "1440p", screenShareFps: 120, screenShareMode: "detail", screenShareLowLatency });
+  const f = fixture(), expectedHint = screenShareLowLatency ? "detail" : "motion";
+  // The capture fixture intentionally does not copy capture options to the raw
+  // track: publishing must apply the LiveKit workaround before encoding starts.
+  f.track.mediaStreamTrack.contentHint = screenShareLowLatency ? "motion" : "detail";
+  f.participant.publishTrack.mockImplementationOnce(async () => {
+    expect(f.track.mediaStreamTrack.contentHint).toBe(expectedHint);
+    return {};
+  });
+  render(<GroupScreenShareControl room={f.room} groupId="group" keyEpoch={1} />);
+  fireEvent.click(screen.getByRole("button", { name: "screenShare" }));
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: "screenShare" })).toHaveAttribute("aria-pressed", "true"));
+  expect(f.participant.createScreenTracks).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    contentHint: expectedHint, resolution: { width: 2560, height: 1440, frameRate: 120 },
+  }));
+  expect(f.participant.publishTrack).toHaveBeenCalledExactlyOnceWith(f.track, expect.objectContaining({
+    videoCodec: screenShareLowLatency ? "h264" : "vp9", simulcast: true,
+    degradationPreference: "maintain-resolution", screenShareEncoding: { maxBitrate: 18_000_000, maxFramerate: 120 },
+  }));
+  expect(f.track.mediaStreamTrack.contentHint).toBe(expectedHint);
+  expect(useVoiceStore.getState().screenShareMode).toBe("detail");
+});
+
 it("requires explicit audio choice and reports source-provided video-only as partial success",async()=>{
  const f=fixture();render(<GroupScreenShareControl room={f.room} groupId="group" keyEpoch={1}/>);const consent=screen.getByRole("checkbox",{name:"privateScreenAudioBrowserConsent"});expect(consent).not.toBeChecked();fireEvent.click(consent);fireEvent.click(screen.getByRole("button",{name:"screenShare"}));await vi.waitFor(()=>expect(screen.getByRole("button",{name:"screenShare"})).toHaveAttribute("aria-pressed","true"));expect(screen.getByText("privateScreenAudioNotReturned")).toBeInTheDocument();expect(screen.queryByText("privateScreenAudioShared")).toBeNull();expect(f.participant.createScreenTracks).toHaveBeenCalledWith(expect.objectContaining({audio:expect.objectContaining({channelCount:2})}));
 });

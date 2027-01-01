@@ -19,29 +19,9 @@
  *     watchingScreenShares). Default is unsubscribed, so screen-share
  *     bandwidth costs nothing until someone actively wants to view.
  *
- * Four effects implement this:
- *
- *   1. TrackPublished listener — when a remote publishes a new track, set
- *      its subscription state immediately based on current store state
- *      (read via getState() since the listener stays attached across
- *      changes).
- *
- *   2. Deafen-driven mic subscription — when effectiveDeafened toggles,
- *      walk every remote and update mic subscription. Also runs on (re)mount
- *      to handle the "join already deafened" case where mic tracks would
- *      otherwise stay subscribed from a previous session.
- *
- *   3. Watch-state-driven screen-share subscription — when
- *      watchingScreenShares changes, walk every remote and update
- *      screen-share subscription accordingly.
- *
- *   4. Watch-state cleanup — when a remote stops sharing or disconnects,
- *      remove their entry from watchingScreenShares. Without this, the grid
- *      stays in compact mode (icons stuck top-aligned) because the watch
- *      entry persists even though no share is visible.
- *
- * Was previously ~80 lines of four interleaved useEffects in
- * VoiceStateManager.tsx.
+ * One room-scoped reconciler owns live subscriptions and binds watch intent
+ * to a tagged logical broadcast. Video republishes keep that exact intent;
+ * new captures, legacy unpublishes and room/key/account changes retire it.
  */
 
 import { useEffect } from "react";
@@ -57,161 +37,142 @@ import {
 import { useVoiceStore } from "../stores/voiceStore";
 import { resolveUserId } from "../utils/constants";
 import { logToServer } from "../api/clientLog";
+import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
+import { screenShareSessionId, screenShareWatchScope } from "../webrtc/screenShareSession";
 
 export function useTrackSubscriptions(room: Room): void {
-  const isDeafened = useVoiceStore((s) => s.isDeafened);
-  const isServerDeafened = useVoiceStore((s) => s.isServerDeafened);
-  const watchingScreenShares = useVoiceStore((s) => s.watchingScreenShares);
+  const channel = useVoiceStore(s => s.currentVoiceChannelId);
+  const join = useVoiceStore(s => s._joinGeneration);
+  const keyContext = useVoiceStore(s => s.e2eeKeyContext);
+  const keyEpoch = useVoiceStore(s => s.e2eeKeyEpoch);
+  const keyIndex = useVoiceStore(s => s.e2eeKeyIndex);
 
-  const effectiveDeafened = isDeafened || isServerDeafened;
-
-  // Effect 1: explicit subscribe on TrackPublished. Listener reads state
-  // via getState() so it doesn't need to re-register on every change.
   useEffect(() => {
-    function handleTrackPublished(
-      publication: RemoteTrackPublication,
-      participant: RemoteParticipant,
-    ) {
-      if (
-        publication.source === Track.Source.ScreenShare ||
-        publication.source === Track.Source.ScreenShareAudio
-      ) {
-        const watching =
-          useVoiceStore.getState().watchingScreenShares[
-            resolveUserId(participant.identity)
-          ] ?? false;
-        // Diagnostic — emit the publisher-side track arriving in our room.
-        // Pair against the publisher's screen_share_publish_details row to
-        // verify the SFU forwarded the publication. Absence of this row on
-        // any viewer means the publish never propagated (network / SFU
-        // misconfiguration), not a subscription bug.
+    const auth = getAuthSessionSnapshot();
+    const scope = screenShareWatchScope(room, [channel, join, keyContext, keyEpoch, keyIndex, auth.ownerId, auth.generation]);
+    const videos = new Map<string, RemoteTrackPublication>();
+    const seenVideos = new WeakSet<RemoteTrackPublication>();
+    let active = true;
+    let reconciling = false;
+    const current = () => {
+      const state = useVoiceStore.getState(), now = getAuthSessionSnapshot();
+      return active && state.currentVoiceChannelId === channel && state._joinGeneration === join
+        && state.e2eeKeyContext === keyContext && state.e2eeKeyEpoch === keyEpoch && state.e2eeKeyIndex === keyIndex
+        && now.ownerId === auth.ownerId && now.generation === auth.generation;
+    };
+    const belongs = (participant: RemoteParticipant, publication?: RemoteTrackPublication) =>
+      room.remoteParticipants.get(participant.identity) === participant
+      && (!publication || participant.trackPublications.get(publication.trackSid) === publication);
+    const isScreen = (publication: RemoteTrackPublication) =>
+      publication.source === Track.Source.ScreenShare || publication.source === Track.Source.ScreenShareAudio;
+    const applyScreens = () => {
+      if (reconciling || !active) return;
+      reconciling = true;
+      try {
+        const valid = current();
+        if (!valid && useVoiceStore.getState().screenShareWatchScope === scope) useVoiceStore.getState().setScreenShareWatchScope(null);
+        // Bind the selected video first, even when audio was announced first.
+        for (const [identity, publication] of videos) {
+          const participant = room.remoteParticipants.get(identity);
+          if (valid && participant && belongs(participant, publication)) {
+            useVoiceStore.getState().bindScreenShareWatchSession(resolveUserId(identity), screenShareSessionId(publication.trackName));
+          }
+        }
+        room.remoteParticipants.forEach(participant => participant.trackPublications.forEach(publication => {
+          if (!isScreen(publication)) return;
+          const state = useVoiceStore.getState(), userId = resolveUserId(participant.identity);
+          const selected = state.watchingScreenShareSessions[userId];
+          const session = screenShareSessionId(publication.trackName);
+          const watching = valid && !!state.watchingScreenShares[userId];
+          const selectedVideo = publication.source !== Track.Source.ScreenShare || videos.get(participant.identity) === publication;
+          // Tagged audio cannot gain consent before its video, nor inherit a
+          // previous capture's consent while a new publication is arriving.
+          publication.setSubscribed(watching && selectedVideo && (session ? selected === session : !selected));
+        }));
+      } finally { reconciling = false; }
+    };
+    const applyOther = (publication: RemoteTrackPublication) => {
+      if (!current()) return;
+      if (publication.source === Track.Source.Camera) publication.setSubscribed(true);
+      else if (publication.source === Track.Source.Microphone) {
+        const state = useVoiceStore.getState();
+        publication.setSubscribed(!(state.isDeafened || state.isServerDeafened));
+      }
+    };
+    const rememberVideo = (participant: RemoteParticipant, publication: RemoteTrackPublication) => {
+      const previous = videos.get(participant.identity);
+      if (seenVideos.has(publication) && previous !== publication) return false;
+      // Legacy publishers cannot prove that two SIDs belong to one capture,
+      // including when the replacement arrives before the old unpublish.
+      if (previous && previous !== publication && !screenShareSessionId(previous.trackName)) {
+        useVoiceStore.getState().removeWatchScreenShare(resolveUserId(participant.identity));
+      }
+      seenVideos.add(publication); videos.set(participant.identity, publication);
+      return true;
+    };
+    const published = (publication: RemoteTrackPublication, participant: RemoteParticipant) => {
+      if (!current() || !belongs(participant, publication)) return;
+      if (publication.source === Track.Source.ScreenShare && !rememberVideo(participant, publication)) return;
+      if (isScreen(publication)) {
         logToServer("info", "screen_share_remote_track_published", {
-          publisherIdentity: participant.identity,
-          publisherUserId: resolveUserId(participant.identity),
-          source: publication.source,
-          trackSid: publication.trackSid ?? "",
-          watching,
+          publisherIdentity: participant.identity, publisherUserId: resolveUserId(participant.identity),
+          source: publication.source, trackSid: publication.trackSid ?? "",
+          watching: !!useVoiceStore.getState().watchingScreenShares[resolveUserId(participant.identity)],
         });
-        publication.setSubscribed(watching);
-        return;
-      }
-
-      if (publication.source === Track.Source.Microphone) {
-        const { isDeafened: deaf, isServerDeafened: srvDeaf } =
-          useVoiceStore.getState();
-        publication.setSubscribed(!(deaf || srvDeaf));
-        return;
-      }
-
-      // Cameras are auto-subscribed: any participant publishing a camera
-      // appears in the central CameraView for everyone, no opt-in.
-      if (publication.source === Track.Source.Camera) {
-        publication.setSubscribed(true);
-      }
-    }
-
-    // Subscribe to existing camera publications on (re)mount — TrackPublished
-    // only fires for NEW tracks, so participants who joined with cameras
-    // already on need explicit subscription here.
-    room.remoteParticipants.forEach((participant) => {
-      participant.trackPublications.forEach((pub) => {
-        if (pub.source === Track.Source.Camera) {
-          (pub as RemoteTrackPublication).setSubscribed(true);
-        }
-      });
-    });
-
-    room.on(RoomEvent.TrackPublished, handleTrackPublished);
-    return () => {
-      room.off(RoomEvent.TrackPublished, handleTrackPublished);
+        applyScreens();
+      } else applyOther(publication);
     };
-  }, [room]);
-
-  // Effect 2: deafen toggle → mic subscription on every remote.
-  useEffect(() => {
-    room.remoteParticipants.forEach((participant) => {
-      participant.trackPublications.forEach((pub) => {
-        if (pub.source === Track.Source.Microphone) {
-          (pub as RemoteTrackPublication).setSubscribed(!effectiveDeafened);
+    const connected = (participant: RemoteParticipant) => {
+      if (!current() || !belongs(participant)) return;
+      participant.trackPublications.forEach(publication => {
+        if (publication.source === Track.Source.ScreenShare) {
+          rememberVideo(participant, publication);
         }
+        else applyOther(publication);
       });
-    });
-  }, [effectiveDeafened, room]);
-
-  // Effect 3: watchingScreenShares change → screen-share subscription.
-  useEffect(() => {
-    room.remoteParticipants.forEach((participant) => {
-      const watching =
-        watchingScreenShares[resolveUserId(participant.identity)] ?? false;
-
-      participant.trackPublications.forEach((pub) => {
-        if (
-          pub.source === Track.Source.ScreenShare ||
-          pub.source === Track.Source.ScreenShareAudio
-        ) {
-          (pub as RemoteTrackPublication).setSubscribed(watching);
-        }
-      });
-    });
-  }, [watchingScreenShares, room]);
-
-  // Effect 3.5: when a remote participant is discovered after our useEffects
-  // have mounted (slow iOS Safari, network re-stabilization, etc.), the SDK
-  // surfaces them via ParticipantConnected with their existing publications
-  // already in trackPublications — but it does NOT re-fire TrackPublished
-  // for those pre-existing tracks. Walk them here so cameras and mics get
-  // subscribed without waiting for a new publish.
-  useEffect(() => {
-    function handleParticipantConnected(participant: RemoteParticipant) {
-      const { isDeafened: deaf, isServerDeafened: srvDeaf, watchingScreenShares: ws } =
-        useVoiceStore.getState();
-      const watching = ws[resolveUserId(participant.identity)] ?? false;
-
-      participant.trackPublications.forEach((pub) => {
-        if (pub.source === Track.Source.Camera) {
-          pub.setSubscribed(true);
-        } else if (pub.source === Track.Source.Microphone) {
-          pub.setSubscribed(!(deaf || srvDeaf));
-        } else if (
-          pub.source === Track.Source.ScreenShare ||
-          pub.source === Track.Source.ScreenShareAudio
-        ) {
-          pub.setSubscribed(watching);
-        }
-      });
-    }
-
-    room.on(RoomEvent.ParticipantConnected, handleParticipantConnected);
-    return () => {
-      room.off(RoomEvent.ParticipantConnected, handleParticipantConnected);
+      applyScreens();
     };
-  }, [room]);
-
-  // Effect 4: clean up watch state when a remote stops sharing or leaves.
-  useEffect(() => {
-    function handleRemoteTrackUnpublished(
-      publication: RemoteTrackPublication,
-      participant: RemoteParticipant,
-    ) {
-      if (publication.source !== Track.Source.ScreenShare) return;
-      useVoiceStore
-        .getState()
-        .removeWatchScreenShare(resolveUserId(participant.identity));
-    }
-
-    function handleParticipantDisconnected(participant: RemoteParticipant) {
-      useVoiceStore
-        .getState()
-        .removeWatchScreenShare(resolveUserId(participant.identity));
-    }
-
-    room.on(RoomEvent.TrackUnpublished, handleRemoteTrackUnpublished);
-    room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
-    return () => {
-      room.off(RoomEvent.TrackUnpublished, handleRemoteTrackUnpublished);
-      room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
+    const unpublished = (publication: RemoteTrackPublication, participant: RemoteParticipant) => {
+      if (!current() || publication.source !== Track.Source.ScreenShare || videos.get(participant.identity) !== publication) return;
+      const state = useVoiceStore.getState(), userId = resolveUserId(participant.identity);
+      const session = screenShareSessionId(publication.trackName);
+      // Exact-session consent survives only a transport publication gap. The
+      // server stop/leave/snapshot and a different session name retire it.
+      if (!session || state.watchingScreenShareSessions[userId] !== session) {
+        videos.delete(participant.identity);
+        state.removeWatchScreenShare(userId);
+      }
+      state.clearScreenShareQualityGrade(userId);
     };
-  }, [room]);
+    const disconnected = (participant: RemoteParticipant) => {
+      if (!current()) return;
+      const replacement = room.remoteParticipants.get(participant.identity);
+      if (replacement && replacement !== participant) return;
+      videos.delete(participant.identity);
+      const state = useVoiceStore.getState(), userId = resolveUserId(participant.identity);
+      state.removeWatchScreenShare(userId);
+      state.clearScreenShareQualityGrade(userId);
+    };
+    const changed = () => {
+      applyScreens();
+      if (current()) room.remoteParticipants.forEach(participant => participant.trackPublications.forEach(applyOther));
+    };
+    useVoiceStore.getState().setScreenShareWatchScope(scope);
+    room.on(RoomEvent.TrackPublished, published).on(RoomEvent.ParticipantConnected, connected)
+      .on(RoomEvent.TrackUnpublished, unpublished).on(RoomEvent.ParticipantDisconnected, disconnected);
+    const offStore = useVoiceStore.subscribe((state, previous) => {
+      if (state.watchingScreenShares !== previous.watchingScreenShares
+        || state.watchingScreenShareSessions !== previous.watchingScreenShareSessions
+        || state.isDeafened !== previous.isDeafened || state.isServerDeafened !== previous.isServerDeafened || !current()) changed();
+    });
+    const offOwner = subscribeAuthOwnerChanges(changed), offGeneration = subscribeAuthGenerationChanges(changed);
+    room.remoteParticipants.forEach(connected);
+    return () => {
+      active = false; offStore(); offOwner(); offGeneration();
+      room.off(RoomEvent.TrackPublished, published).off(RoomEvent.ParticipantConnected, connected)
+        .off(RoomEvent.TrackUnpublished, unpublished).off(RoomEvent.ParticipantDisconnected, disconnected);
+    };
+  }, [room, channel, join, keyContext, keyEpoch, keyIndex]);
 
   // Effect 5 (diagnostic only): emit when ScreenShare tracks actually arrive
   // on this viewer's SFU connection. This is the final round-trip

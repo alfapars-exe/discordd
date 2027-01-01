@@ -1,7 +1,7 @@
 /**
  * voiceWsSlice — WebSocket event handlers for voice state.
  *
- * Pure state transformers — no side effects beyond updating Zustand state.
+ * State transformers; terminal events also retire pending voice requests.
  * Handlers cross-slice: disconnect handlers also reset screenshare fields
  * owned by voiceScreenShareSlice. Legal because slices share a single store.
  */
@@ -10,6 +10,21 @@ import type { StateCreator } from "zustand";
 import type { VoiceState, VoiceStateUpdateData } from "../../types";
 import type { VoiceStore } from "../voiceStore";
 import { clearVoiceRecoveryMark } from "../shared/voiceRecovery";
+
+/** Accepted server state retires consent even if the incremental stop was missed. */
+function retireStoppedWatches(state: VoiceStore, voices: Record<string, VoiceState[]>, users = Object.keys(state.watchingScreenShares)): Partial<VoiceStore> {
+  const watching = { ...state.watchingScreenShares }, sessions = { ...state.watchingScreenShareSessions };
+  const grades = { ...state.screenShareQualityGradeByPublisher }, history = { ...state.screenShareQualityHistoryByPublisher };
+  let changed = false;
+  const active = voices[state.currentVoiceChannelId ?? ""] ?? [];
+  for (const user of users) {
+    if (active.some(participant => participant.user_id === user && participant.is_streaming)) continue;
+    if (watching[user] || sessions[user] || grades[user] || history[user]) changed = true;
+    delete watching[user]; delete sessions[user]; delete grades[user]; delete history[user];
+  }
+  return changed ? { watchingScreenShares: watching, watchingScreenShareSessions: sessions,
+    screenShareQualityGradeByPublisher: grades, screenShareQualityHistoryByPublisher: history } : {};
+}
 
 export type VoiceWsSlice = {
   afkKickInfo: { channelName: string; serverName: string } | null;
@@ -39,7 +54,7 @@ export const createVoiceWsSlice: StateCreator<
   [],
   [],
   VoiceWsSlice
-> = (set) => {
+> = (set, get) => {
   // These overlays contain only deltas newer than the most recent snapshot.
   // They are connection-local and are discarded when the server epoch changes.
   const userRevisions = new Map<string, { revision: number; state: VoiceState | null }>();
@@ -55,6 +70,8 @@ export const createVoiceWsSlice: StateCreator<
       viewerRevisions.clear();
       deletedChannels.clear();
       snapshotRevision = 0;
+      set({ watchingScreenShares: {}, watchingScreenShareSessions: {}, screenShareWatchScope: null,
+        screenShareQualityGradeByPublisher: {}, screenShareQualityHistoryByPublisher: {} });
     }
     activeEpoch = epoch;
     return true;
@@ -151,7 +168,9 @@ export const createVoiceWsSlice: StateCreator<
 
       if (revision !== undefined) userRevisions.set(data.user_id, { revision, state: resultingState });
       applied = true;
-      return { voiceStates: newStates };
+      const stoppedHere = data.channel_id === state.currentVoiceChannelId
+        && (data.action === "leave" || data.action === "update" && !data.is_streaming);
+      return { voiceStates: newStates, ...(stoppedHere ? retireStoppedWatches(state, newStates, [data.user_id]) : {}) };
     });
     return applied;
   },
@@ -226,7 +245,7 @@ export const createVoiceWsSlice: StateCreator<
     }
 
     if (revision !== undefined) snapshotRevision = watermark;
-    set({ voiceStates: grouped, screenShareViewers: viewerSeed });
+    set(state => ({ voiceStates: grouped, screenShareViewers: viewerSeed, ...retireStoppedWatches(state, grouped) }));
     return true;
   },
 
@@ -261,6 +280,7 @@ export const createVoiceWsSlice: StateCreator<
   },
 
   handleForceDisconnect: () => {
+    get()._cancelVoiceRequests();
     console.warn("[voiceStore] handleForceDisconnect CALLED", { timestamp: new Date().toISOString() });
     clearVoiceRecoveryMark();
     // Admin force-disconnected us — same cleanup as leave but no WS event sent
@@ -277,6 +297,8 @@ export const createVoiceWsSlice: StateCreator<
       isStreaming: false,
       activeSpeakers: {},
       watchingScreenShares: {},
+      watchingScreenShareSessions: {},
+      screenShareWatchScope: null,
       screenShareViewers: {},
       rtt: 0,
       connectionQuality: {},
@@ -284,6 +306,7 @@ export const createVoiceWsSlice: StateCreator<
   },
 
   handleAFKKick: (channelName: string, serverName: string) => {
+    get()._cancelVoiceRequests();
     console.warn("[voiceStore] handleAFKKick CALLED", { timestamp: new Date().toISOString(), channelName, serverName });
     clearVoiceRecoveryMark();
     set({
@@ -298,6 +321,8 @@ export const createVoiceWsSlice: StateCreator<
       isStreaming: false,
       activeSpeakers: {},
       watchingScreenShares: {},
+      watchingScreenShareSessions: {},
+      screenShareWatchScope: null,
       screenShareViewers: {},
       rtt: 0,
       connectionQuality: {},
@@ -308,6 +333,7 @@ export const createVoiceWsSlice: StateCreator<
   dismissAFKKick: () => set({ afkKickInfo: null }),
 
   handleVoiceReplaced: () => {
+    get()._cancelVoiceRequests();
     console.warn("[voiceStore] handleVoiceReplaced CALLED", { timestamp: new Date().toISOString() });
     clearVoiceRecoveryMark();
     // Another session took over voice — leave silently, skip auto-rejoin.
@@ -324,6 +350,8 @@ export const createVoiceWsSlice: StateCreator<
       isStreaming: false,
       activeSpeakers: {},
       watchingScreenShares: {},
+      watchingScreenShareSessions: {},
+      screenShareWatchScope: null,
       screenShareViewers: {},
       rtt: 0,
       connectionQuality: {},

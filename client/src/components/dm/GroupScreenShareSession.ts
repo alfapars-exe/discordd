@@ -5,7 +5,7 @@ import {SCREEN_SHARE_AUDIO_PUBLISH}from "../../hooks/useScreenSharePublishDefaul
 import { ConnectionState, LocalAudioTrack, LocalVideoTrack, Track, type LocalTrack, type Room, type TrackPublishOptions } from "livekit-client";
 import { captureAdmissionCurrent } from "../../audio/microphoneAdmission";
 import { privateScreenResolution, type PrivateScreenQuality, type ScreenMetrics } from "../../utils/privateScreenQuality";
-import { resolveScreenSharePublishDefaults } from "../../utils/screenShareProfile";
+import { livekitScreenShareContentHint, resolveScreenSharePublishDefaults } from "../../utils/screenShareProfile";
 import { LiveKitScreenShareUpdater } from "../../webrtc/livekitScreenShareUpdate";
 
 export type GroupShareAudioStatus="off"|"starting"|"shared"|"not_returned"|"unavailable"|"ended";
@@ -28,9 +28,10 @@ export class GroupScreenShareSession {
   async start(settings: PrivateScreenQuality, publish: TrackPublishOptions, contentHint: "motion" | "detail",audioRequested=false) {
     if (this.started || !this.current()) return false;
     this.started = true;
+    const captureHint = livekitScreenShareContentHint(publish.videoCodec, contentHint);
     // Browser audio is supplied only by the explicit source-picker choice.
     // Electron uses a separate non-stealing process-exclusive capture lease.
-    const captured = await this.room.localParticipant.createScreenTracks({ audio: audioRequested&&!isElectron()?{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:2}:false, resolution: privateScreenResolution(settings, this.display), contentHint });
+    const captured = await this.room.localParticipant.createScreenTracks({ audio: audioRequested&&!isElectron()?{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:2}:false, resolution: privateScreenResolution(settings, this.display), contentHint: captureHint });
     const tracks = captured.filter(track => track.kind === Track.Kind.Video);
     const capturedAudio=captured.filter(track=>track.kind===Track.Kind.Audio&&audioRequested&&!isElectron()).slice(0,1);
     captured.filter(track=>!tracks.includes(track)&&!capturedAudio.includes(track)).forEach(track=>track.stop());
@@ -41,6 +42,7 @@ export class GroupScreenShareSession {
         await track.mute();
         track.mediaStreamTrack.enabled = false;
         if (!this.current() || hasEnded(track.mediaStreamTrack)) { this.dispose(); return false; }
+        track.mediaStreamTrack.contentHint = captureHint;
         await this.room.localParticipant.publishTrack(track, { ...publish, source: Track.Source.ScreenShare, stream: "screenshare" });
         if (!this.current() || hasEnded(track.mediaStreamTrack)) {
           track.mediaStreamTrack.enabled = false; track.stop();

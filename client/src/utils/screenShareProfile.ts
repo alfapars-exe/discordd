@@ -19,6 +19,8 @@ export type ScreenSharePublishDefaults = {
     screenShareEncoding: { maxBitrate: number; maxFramerate: number };
     /** Additional encodings below the source; LiveKit adds the source layer. */
     screenShareSimulcastLayers?: VideoPreset[];
+    simulcast: boolean;
+    scalabilityMode?: "L1T3";
     videoCodec: "vp9" | "h264";
     backupCodec?: {
       codec: "h264";
@@ -69,6 +71,14 @@ const LAYERS: Record<QualityTier, readonly Layer[]> = {
   "4k": [[1280, 720, 800_000, 15], [2560, 1440, 5_000_000, 30]],
 };
 
+/** Keep Chromium's VP9 screen encoder on its motion path when explicit RID
+ * simulcast bypasses the SDK's implicit-SVC contentHint workaround. This is a
+ * LiveKit boundary policy; direct P2P capture keeps the requested content hint.
+ */
+export function livekitScreenShareContentHint(videoCodec: string | undefined, requested: "motion" | "detail"): "motion" | "detail" {
+  return videoCodec === "vp9" ? "motion" : requested;
+}
+
 function tierForWidth(width: number): QualityTier {
   if (width >= 3840) return "4k";
   if (width >= 2560) return "1440p";
@@ -107,19 +117,25 @@ export function resolveScreenSharePublishDefaults(
     : fps >= 60 ? sixty : thirty;
   const videoCodec = settings.screenShareLowLatency ? "h264" : "vp9";
   const contentHint = settings.screenShareMode === "detail" ? "detail" : "motion";
+  // Keep a useful motion rate when a viewer steps down from a large source.
+  // The detail ladder retains larger, slower layers for readable text.
+  const layers = contentHint === "motion" && qualityTier !== "720p"
+    ? LAYERS["1080p"]
+    : LAYERS[qualityTier];
 
   return {
     screenShareCapture: { contentHint },
     screenSharePublish: {
       screenShareEncoding: { maxBitrate, maxFramerate: fps },
-      // VP9 layering stays under SDK control, including its screen-share
-      // browser workarounds. Do not force an SVC scalability mode here.
-      screenShareSimulcastLayers: videoCodec === "h264"
-        ? LAYERS[qualityTier]
-          .filter(([layerWidth, layerHeight]) => layerWidth < width && layerHeight < height)
-          .map(([layerWidth, layerHeight, bitrate, layerFps]) =>
-            new VideoPreset(layerWidth, layerHeight, bitrate, Math.min(fps, layerFps)))
-        : undefined,
+      // Explicit L1T3 lets LiveKit signal VP9's independent RID streams before
+      // encoding setup. Its implicit screen-share mode misses that metadata in
+      // SDK 2.23. Bounded lower layers let constrained viewers keep moving.
+      simulcast: true,
+      ...(videoCodec === "vp9" ? { scalabilityMode: "L1T3" as const } : {}),
+      screenShareSimulcastLayers: layers
+        .filter(([layerWidth, layerHeight]) => layerWidth < width && layerHeight < height)
+        .map(([layerWidth, layerHeight, bitrate, layerFps]) =>
+          new VideoPreset(layerWidth, layerHeight, bitrate, Math.min(fps, layerFps))),
       videoCodec,
       // Retain the existing compatibility budget. A viewer using this
       // fallback can receive less detail/FPS than the primary VP9 stream.

@@ -1,7 +1,7 @@
 import { LocalAudioTrack as LKLocalAudioTrack, Track, type LocalParticipant, type LocalTrackPublication } from "livekit-client";
 import type { ScreenShareQuality, ScreenShareFps } from "../stores/voiceStore";
 import type { DisplayInfo } from "../hooks/useDisplayInfo";
-import { resolveScreenSharePublishDefaults, type ScreenShareProfileSettings, type ScreenSharePublishDefaults } from "../utils/screenShareProfile";
+import { livekitScreenShareContentHint, resolveScreenSharePublishDefaults, type ScreenShareProfileSettings, type ScreenSharePublishDefaults } from "../utils/screenShareProfile";
 import { privateScreenResolution } from "../utils/privateScreenQuality";
 
 type DesktopBranch = "electron-audio" | "browser";
@@ -40,7 +40,7 @@ export function createDesktopScreenShareController(operations: DesktopOperations
     await Promise.all(tracks.map(track => localParticipant.unpublishTrack(track).catch(() => {})));
   };
   async function startElectron(ssq: ScreenShareQuality, ssFps: ScreenShareFps,
-    streamName: string, attemptStart: number, shouldCancel: () => boolean): Promise<void> {
+    streamName: string, attemptStart: number, shouldCancel: () => boolean, sessionName?: string): Promise<void> {
     const branch = "electron-audio";
     const opts = resolveScreenSharePublishDefaults({ ...operations.getSettings(), screenShareQuality: ssq, screenShareFps: ssFps }, operations.getDisplay());
     // captureOptions (2nd arg) — getDisplayMedia hints; we suppress
@@ -50,10 +50,10 @@ export function createDesktopScreenShareController(operations: DesktopOperations
     const publication = await localParticipant.setScreenShareEnabled(true, {
       audio: false,
       resolution: resolutionFor(ssq, ssFps, operations.getDisplay()),
-      contentHint: opts.screenShareCapture.contentHint,
+      contentHint: livekitScreenShareContentHint(opts.screenSharePublish.videoCodec, opts.screenShareCapture.contentHint),
       // Name the video's MediaStream so the separately-published WASAPI
       // audio track (below) can join the same stream → A/V sync grouping.
-    }, { ...opts.screenSharePublish, stream: streamName });
+    }, { ...opts.screenSharePublish, stream: streamName, ...(sessionName ? { name: sessionName } : {}) });
 
     if (shouldCancel()) { await retireCancelledStart(publication, streamName); return; }
 
@@ -98,6 +98,7 @@ export function createDesktopScreenShareController(operations: DesktopOperations
       ...opts.screenShareAudioPublish,
       // Same stream name as the video above → one MediaStream for A/V sync.
       stream: streamName,
+      ...(sessionName ? { name: sessionName } : {}),
     });
     if(shouldCancel()||audioTrack.readyState!=="live"){lkTrack.stop();await localParticipant.unpublishTrack(lkTrack).catch(()=>{});return;}
     await lkTrack.unmute();
@@ -142,7 +143,7 @@ export function createDesktopScreenShareController(operations: DesktopOperations
           }
         : false,
       resolution: resolutionFor(effQ, effFps, operations.getDisplay()),
-      contentHint: opts.screenShareCapture.contentHint,
+      contentHint: livekitScreenShareContentHint(opts.screenSharePublish.videoCodec, opts.screenShareCapture.contentHint),
       // Audio publish profile (stereo + DTX-off) merged into the single
       // publishOptions; the video track ignores audio-only fields and vice-versa.
     }, { ...opts.screenSharePublish, ...opts.screenShareAudioPublish, stream: streamName });
@@ -160,8 +161,8 @@ export function createDesktopScreenShareController(operations: DesktopOperations
   }
   return {
     async start(branch: DesktopBranch, ssq: ScreenShareQuality, ssFps: ScreenShareFps,
-      streamName: string, attemptStart: number, initialAudio: boolean, shouldCancel: () => boolean): Promise<void> {
-      if (branch === "electron-audio") await startElectron(ssq, ssFps, streamName, attemptStart, shouldCancel);
+      streamName: string, attemptStart: number, initialAudio: boolean, shouldCancel: () => boolean, sessionName?: string): Promise<void> {
+      if (branch === "electron-audio") await startElectron(ssq, ssFps, streamName, attemptStart, shouldCancel, sessionName);
       else await startBrowser(ssq, ssFps, streamName, attemptStart, initialAudio, shouldCancel);
     },
     async stop(): Promise<void> {

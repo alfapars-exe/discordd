@@ -38,7 +38,7 @@
   "screenShareQualityFair": "Quality: fair",
   "screenShareQualityPoor": "Quality: poor",
   "publisherWarningCpuTitle": "Encoder CPU bottlenecked",
-  "publisherWarningCpuHint": "Turn on Low-Latency Mode (switches to H264, uses hardware encode).",
+  "publisherWarningCpuHint": "Try Low-Latency Mode (H264). Hardware acceleration depends on your device; reducing resolution or FPS can also help.",
   "publisherWarningBandwidthTitle": "Upload bandwidth tight",
   "publisherWarningBandwidthHint": "Try lowering the resolution or frame rate.",
   "screenShareQualityHistoryTitle": "Last {{seconds}}s quality",

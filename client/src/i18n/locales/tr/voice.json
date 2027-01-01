@@ -38,7 +38,7 @@
   "screenShareQualityFair": "Kalite: orta",
   "screenShareQualityPoor": "Kalite: düşük",
   "publisherWarningCpuTitle": "Encoder CPU yetersiz",
-  "publisherWarningCpuHint": "Düşük Gecikme Modu'nu aç (codec'i H264'e geçirir, donanım encode kullanır).",
+  "publisherWarningCpuHint": "Düşük Gecikme Modu'nu (H264) dene. Donanım hızlandırması cihazına bağlıdır; çözünürlüğü veya FPS'i azaltmak da yardımcı olabilir.",
   "publisherWarningBandwidthTitle": "Yayın bandwidth'i düşük",
   "publisherWarningBandwidthHint": "Çözünürlüğü veya FPS'i düşürmeyi dene.",
   "screenShareQualityHistoryTitle": "Son {{seconds}}s kalite",

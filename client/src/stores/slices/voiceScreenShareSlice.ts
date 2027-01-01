@@ -53,6 +53,11 @@ export const SCREEN_SHARE_HISTORY_WINDOW_MS = 60_000;
 export type VoiceScreenShareSlice = {
   /** streamer user IDs we're actively subscribed to */
   watchingScreenShares: Record<string, boolean>;
+  /** Exact logical broadcasts selected by this room/key session, never persisted. */
+  watchingScreenShareSessions: Record<string, string>;
+  screenShareWatchScope: string | null;
+  setScreenShareWatchScope: (scope: string | null) => void;
+  bindScreenShareWatchSession: (userId: string, sessionId: string | null) => boolean;
   /**
    * streamerUserID -> list of viewer user IDs (maintained via WS events).
    *
@@ -113,22 +118,51 @@ export const createVoiceScreenShareSlice: StateCreator<
   VoiceScreenShareSlice
 > = (set, get) => ({
   watchingScreenShares: {},
+  watchingScreenShareSessions: {},
+  screenShareWatchScope: null,
   screenShareViewers: {},
   screenShareQualityGradeByPublisher: {},
   screenSharePublisherWarning: null,
   screenShareQualityHistoryByPublisher: {},
 
+  setScreenShareWatchScope: (scope) => {
+    const previous = get().screenShareWatchScope;
+    if (previous === scope) return;
+    // The first room may mount after the user clicked Watch. Every subsequent
+    // room, join, key or account boundary requires a fresh opt-in.
+    set(previous === null && scope !== null ? { screenShareWatchScope: scope } : {
+      screenShareWatchScope: scope, watchingScreenShares: {}, watchingScreenShareSessions: {},
+      screenShareQualityGradeByPublisher: {}, screenShareQualityHistoryByPublisher: {},
+    });
+  },
+
+  bindScreenShareWatchSession: (userId, sessionId) => {
+    const state = get();
+    if (!state.watchingScreenShares[userId]) return false;
+    const selected = state.watchingScreenShareSessions[userId];
+    if (selected && selected !== sessionId) {
+      state.removeWatchScreenShare(userId);
+      state.clearScreenShareQualityGrade(userId);
+      state._wsSend?.("screen_share_watch", { streamer_user_id: userId, watching: false });
+      return false;
+    }
+    if (sessionId && !selected) set({ watchingScreenShareSessions: { ...state.watchingScreenShareSessions, [userId]: sessionId } });
+    return true;
+  },
+
   toggleWatchScreenShare: (userId: string) => {
-    const { watchingScreenShares, _wsSend } = get();
+    const { watchingScreenShares, watchingScreenShareSessions, _wsSend } = get();
     const isWatching = watchingScreenShares[userId] ?? false;
+    const sessions = { ...watchingScreenShareSessions };
+    delete sessions[userId];
 
     if (isWatching) {
       const next = { ...watchingScreenShares };
       delete next[userId];
-      set({ watchingScreenShares: next });
+      set({ watchingScreenShares: next, watchingScreenShareSessions: sessions });
       playWatchStopSound();
     } else {
-      set({ watchingScreenShares: { ...watchingScreenShares, [userId]: true } });
+      set({ watchingScreenShares: { ...watchingScreenShares, [userId]: true }, watchingScreenShareSessions: sessions });
       playWatchStartSound();
     }
 
@@ -141,11 +175,13 @@ export const createVoiceScreenShareSlice: StateCreator<
   },
 
   removeWatchScreenShare: (userId: string) => {
-    const { watchingScreenShares } = get();
-    if (!watchingScreenShares[userId]) return;
+    const { watchingScreenShares, watchingScreenShareSessions } = get();
+    if (!watchingScreenShares[userId] && !watchingScreenShareSessions[userId]) return;
     const next = { ...watchingScreenShares };
+    const sessions = { ...watchingScreenShareSessions };
     delete next[userId];
-    set({ watchingScreenShares: next });
+    delete sessions[userId];
+    set({ watchingScreenShares: next, watchingScreenShareSessions: sessions });
   },
 
   setScreenShareQualityGrade: (publisherId, quality) => {
@@ -205,7 +241,7 @@ export const createVoiceScreenShareSlice: StateCreator<
   },
 
   focusScreenShare: (userId: string) => {
-    const { watchingScreenShares, _wsSend } = get();
+    const { watchingScreenShares, watchingScreenShareSessions, _wsSend } = get();
     const watchingIds = Object.keys(watchingScreenShares);
 
     if (watchingIds.length === 1 && watchingScreenShares[userId]) return;
@@ -221,7 +257,8 @@ export const createVoiceScreenShareSlice: StateCreator<
       }
     }
 
-    set({ watchingScreenShares: { [userId]: true } });
+    set({ watchingScreenShares: { [userId]: true }, watchingScreenShareSessions:
+      watchingScreenShares[userId] && watchingScreenShareSessions[userId] ? { [userId]: watchingScreenShareSessions[userId] } : {} });
     playWatchStopSound();
   },
 });

@@ -55,7 +55,9 @@ services:
     # ICE config defaults) and an unattended `docker-compose pull`
     # could silently swap in an incompatible build. Bump this tag
     # deliberately after testing the corresponding client SDK.
-    image: livekit/livekit-server:v1.9.12
+    # VP9 screen-share simulcast requires SFU > 1.13.6. Verified with 2.23.0
+    # client metadata/layer tests and packaged Windows media measurements.
+    image: livekit/livekit-server:v1.13.11
     ports:
       - "7880:7880"     # WebSocket signaling
       - "7881:7881"     # WebRTC over TCP

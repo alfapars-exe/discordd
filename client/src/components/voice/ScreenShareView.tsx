@@ -16,6 +16,7 @@ import { useVoiceStore } from "../../stores/voiceStore";
 import { resolveUserId } from "../../utils/constants";
 import ScreenSharePanel from "./ScreenSharePanel";
 import ScreenShareResizeHandle from "./ScreenShareResizeHandle";
+import { matchesScreenShareSession } from "../../webrtc/screenShareSession";
 
 type LayoutMode = "vertical" | "horizontal";
 
@@ -28,6 +29,7 @@ function ScreenShareView() {
   const { t } = useTranslation("voice");
 
   const watchingScreenShares = useVoiceStore((s) => s.watchingScreenShares);
+  const watchingSessions = useVoiceStore((s) => s.watchingScreenShareSessions);
 
   // All screen share tracks (local + remote, no placeholders)
   const allScreenShareTracks = useTracks(
@@ -40,9 +42,10 @@ function ScreenShareView() {
   // so iOS native screen share tracks are matched correctly.
   const screenShareTracks = useMemo(
     () => allScreenShareTracks.filter(
-      (t) => watchingScreenShares[resolveUserId(t.participant.identity)] ?? false
+      (t) => !!watchingScreenShares[resolveUserId(t.participant.identity)] && (t.participant.isLocal
+        || !!t.publication && matchesScreenShareSession(t.publication.trackName, watchingSessions[resolveUserId(t.participant.identity)]))
     ),
-    [allScreenShareTracks, watchingScreenShares]
+    [allScreenShareTracks, watchingScreenShares, watchingSessions]
   );
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("vertical");

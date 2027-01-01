@@ -1,6 +1,7 @@
 import AudioPlaybackRecovery from "./AudioPlaybackRecovery";
 import {getAuthSessionSnapshot}from "../../api/authSessionEvents";
 import {useAuthorizedRoomVideos,manualNativeVideo}from "../../video/useAuthorizedRoomVideos";
+import { matchesScreenShareSession } from "../../webrtc/screenShareSession";
 import {isPresentedVideoContext,subscribeVideoPresentation}from "../../video/videoPresentation";
 import {resolveUserId}from "../../utils/constants";
 /**
@@ -56,6 +57,7 @@ import VoiceRecoveryStatus from "./VoiceRecoveryStatus";
 import { useTranslation } from "react-i18next";
 import { isNativeVoice as checkIsNativeVoice } from "../../utils/nativePlugins";
 import { useEncryptedRoomAdmission } from "../../hooks/useEncryptedRoomAdmission";
+import { useVoiceTransportReady } from "../../hooks/useVoiceTransportReady";
 import { useE2EEKeyProvider } from "../../hooks/useE2EEKeyProvider";
 import { useVoiceAutoRejoin } from "../../hooks/useVoiceAutoRejoin";
 import VoiceStateManager from "./VoiceStateManager";
@@ -208,7 +210,8 @@ function VoiceProvider({ children }: VoiceProviderProps) {
     if (source === Track.Source.ScreenShare || source === Track.Source.ScreenShareAudio) return current.isStreaming;
     return false;
   }, []);
-  const admission = useEncryptedRoomAdmission({ enabled: isConnected && !recovery.suspended, token: livekitToken ?? "", scope: encryption.ownerScope,
+  const transportReady = useVoiceTransportReady();
+  const admission = useEncryptedRoomAdmission({ enabled: isConnected && !recovery.suspended && transportReady, token: livekitToken ?? "", scope: encryption.ownerScope,
     keyScope: encryption.keyScope, keyReady: encryption.keyReady, keyError: encryption.keyError,
     keyProvider, worker: e2eeWorker, roomOptions: roomOptions ?? {}, onError: handleE2eeKeyError, allowRestore });
   useEffect(() => { markReady(admission.publishReady); }, [admission.publishReady, markReady]);
@@ -219,7 +222,11 @@ function VoiceProvider({ children }: VoiceProviderProps) {
     current:()=>{const state=useVoiceStore.getState(),auth=getAuthSessionSnapshot();return !!currentVoiceChannelId&&state.currentVoiceChannelId===currentVoiceChannelId&&state._joinGeneration===videoJoinGeneration
       &&state.livekitToken===livekitToken&&state.livekitUrl===livekitUrl&&state.e2eeKeyContext===keyContext&&state.e2eeKeyEpoch===keyEpoch&&state.e2eeKeyIndex===keyIndex&&state.e2eePassphrase===e2eePassphrase
       &&auth.ownerId===videoAuth.ownerId&&auth.generation===videoAuth.generation;},
-    authorized:(participant,publication)=>publication.source===Track.Source.Camera||!!useVoiceStore.getState().watchingScreenShares[resolveUserId(participant.identity)],
+    authorized:(participant,publication)=>{
+      if (publication.source === Track.Source.Camera) return true;
+      const state = useVoiceStore.getState(), userId = resolveUserId(participant.identity);
+      return !!state.watchingScreenShares[userId] && matchesScreenShareSession(publication.trackName, state.watchingScreenShareSessions[userId]);
+    },
     subscribe:changed=>{const a=useVoiceStore.subscribe(changed),b=subscribeVideoPresentation(changed);return()=>{a();b()}},presented:()=>isPresentedVideoContext(currentVoiceChannelId??"","guild")});
   if (!isInVoice) return <>{children}</>;
   return (

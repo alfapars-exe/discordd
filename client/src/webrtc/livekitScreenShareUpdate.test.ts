@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Track, type LocalParticipant, type LocalVideoTrack, type TrackPublishOptions } from "livekit-client";
 import { registerCaptureAdmission } from "../audio/microphoneAdmission";
 import { LiveKitScreenShareUpdater, isScreenShareReconfiguring, type ScreenShareUpdate } from "./livekitScreenShareUpdate";
+import { createScreenShareSessionName } from "./screenShareSession";
 
 function deferred() {
   let resolve!: () => void;
@@ -17,6 +18,8 @@ function config(codec: "h264" | "vp9" = "vp9", detail = false): ScreenShareUpdat
       source: Track.Source.ScreenShare,
       stream: "screenshare",
       videoCodec: codec,
+      simulcast: true,
+      ...(codec === "vp9" ? { scalabilityMode: "L1T3" as const } : {}),
       screenShareEncoding: { maxBitrate: 8_000_000, maxFramerate: 60 },
       degradationPreference: detail ? "maintain-resolution" : "maintain-framerate",
       backupCodec: codec === "vp9" ? { codec: "h264", encoding: { maxBitrate: 4_000_000, maxFramerate: 30 } } : undefined,
@@ -33,7 +36,7 @@ function fixture(initial = config()) {
   const raw = Object.assign(new EventTarget(), {
     enabled: true,
     readyState: "live" as MediaStreamTrackState,
-    contentHint: initial.contentHint,
+    contentHint: initial.publish.videoCodec === "vp9" ? "motion" : initial.contentHint,
     getConstraints: vi.fn(() => constraints),
     applyConstraints: vi.fn(async (next: MediaTrackConstraints) => { constraints = next; }),
     stop: vi.fn(() => { raw.readyState = "ended"; raw.enabled = false; }),
@@ -52,7 +55,6 @@ function fixture(initial = config()) {
       expect(track).toBe(video);
       published = true;
       track.publishOptions = options;
-      if (options.videoCodec === "vp9") raw.contentHint = "motion";
       return { track };
     }),
     unpublishTrack: vi.fn(async (track: LocalVideoTrack, stop = true) => {
@@ -79,6 +81,17 @@ function fixture(initial = config()) {
 }
 
 describe("LiveKitScreenShareUpdater", () => {
+  it("keeps the capture identity across failed profile changes and rollback", async () => {
+    const initial = config(); initial.publish.name = createScreenShareSessionName();
+    const f = fixture(initial), next = config("h264"); next.publish.name = createScreenShareSessionName();
+    f.participant.publishTrack.mockRejectedValueOnce(new Error("codec rejected"));
+    await expect(f.updater.update(next)).rejects.toThrow("codec rejected");
+    expect(f.participant.publishTrack.mock.calls.map(([, options]) => options.name)).toEqual([initial.publish.name, initial.publish.name]);
+    expect(await f.updater.update(config("h264"))).toBe(true);
+    expect(f.video.publishOptions?.name).toBe(initial.publish.name);
+    expect(f.raw.readyState).toBe("live");
+  });
+
   it("republishes the same captured video with the selected codec and leaves screen audio alone", async () => {
     const f = fixture();
     const unpublish = f.participant.unpublishTrack.getMockImplementation()!;
@@ -115,19 +128,47 @@ describe("LiveKitScreenShareUpdater", () => {
     expect(f.participant.publishTrack).not.toHaveBeenCalled();
   });
 
-  it("does not reuse the SDK's inferred VP9 scalability mode as an explicit mode after a codec switch", async () => {
+  it("applies the VP9 motion workaround before publish and restores H264 detail on rollback", async () => {
+    const f = fixture(config("h264", true));
+    const hints: string[] = [];
+    const publish = f.participant.publishTrack.getMockImplementation()!;
+    f.participant.publishTrack.mockImplementation(async (...args) => {
+      hints.push(f.raw.contentHint);
+      if (hints.length === 1) throw new Error("codec rejected");
+      return publish(...args);
+    });
+    await expect(f.updater.update(config("vp9", true))).rejects.toThrow("codec rejected");
+    expect(hints).toEqual(["motion", "detail"]);
+    expect(f.raw.contentHint).toBe("detail");
+    expect(await f.updater.update(config("vp9", true))).toBe(true);
+    expect(hints).toEqual(["motion", "detail", "motion"]);
+    expect(f.raw.contentHint).toBe("motion");
+    expect(f.video.publishOptions).toMatchObject({ videoCodec: "vp9", scalabilityMode: "L1T3", simulcast: true, degradationPreference: "maintain-resolution" });
+  });
+
+  it("preserves a legacy server's negotiated single-stream fallback on rollback", async () => {
+    const f = fixture();
+    f.video.publishOptions = { ...f.video.publishOptions, simulcast: false };
+    f.participant.publishTrack.mockRejectedValueOnce(new Error("codec rejected"));
+    await expect(f.updater.update(config("h264"))).rejects.toThrow("codec rejected");
+    expect(f.participant.publishTrack.mock.calls[1][1]).toMatchObject({ videoCodec: "vp9", simulcast: false, scalabilityMode: "L1T3" });
+    expect(f.raw.contentHint).toBe("motion");
+  });
+
+  it("removes VP9 scalability mode for H264 and restores the explicit VP9 RID mode on switching back", async () => {
     const f = fixture();
     f.video.publishOptions = { ...f.video.publishOptions, simulcast: true, scalabilityMode: "L1T3" };
     expect(await f.updater.update(config("h264"))).toBe(true);
     expect(f.participant.publishTrack.mock.calls[0][1].scalabilityMode).toBeUndefined();
+    expect(f.participant.publishTrack.mock.calls[0][1].simulcast).toBe(true);
     expect(await f.updater.update(config("vp9"))).toBe(true);
-    // An explicit L1T3 together with simulcast opts into a different SDK path.
-    expect(f.participant.publishTrack.mock.calls[1][1].scalabilityMode).toBeUndefined();
+    expect(f.participant.publishTrack.mock.calls[1][1].scalabilityMode).toBe("L1T3");
+    expect(f.participant.publishTrack.mock.calls[1][1].simulcast).toBe(true);
   });
 
   it("keeps SDK default simulcast metadata out of the requested profile fingerprint", async () => {
     const f = fixture();
-    f.video.publishOptions = { ...f.video.publishOptions, simulcast: true, scalabilityMode: "L1T3" };
+    f.video.publishOptions = { ...f.video.publishOptions, simulcast: false, scalabilityMode: "L1T3" };
     expect(await f.updater.update(config())).toBe(true);
     expect(await f.updater.update(config())).toBe(true);
     expect(await f.updater.update(config("vp9", true))).toBe(true);
@@ -158,6 +199,8 @@ describe("LiveKitScreenShareUpdater", () => {
     f.participant.publishTrack.mockRejectedValueOnce(new Error("codec rejected"));
     await expect(f.updater.update(config("h264"))).rejects.toThrow("codec rejected");
     expect(f.participant.publishTrack.mock.calls.map(([, options]) => options.videoCodec)).toEqual(["h264", "vp9"]);
+    expect(f.participant.publishTrack.mock.calls.map(([, options]) => options.simulcast)).toEqual([true, true]);
+    expect(f.participant.publishTrack.mock.calls.map(([, options]) => options.scalabilityMode)).toEqual([undefined, "L1T3"]);
     expect(f.participant.publishTrack.mock.calls.every(([track]) => track === f.video)).toBe(true);
     expect(f.raw.getConstraints()).toEqual(originalConstraints);
     expect(f.raw.enabled).toBe(true);

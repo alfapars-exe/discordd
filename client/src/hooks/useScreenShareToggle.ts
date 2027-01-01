@@ -63,6 +63,7 @@ import { useSystemAudioCapture } from "./useSystemAudioCapture";
 import { useDisplayInfo } from "./useDisplayInfo";
 import { resolveScreenSharePublishDefaults, type ScreenSharePublishDefaults } from "../utils/screenShareProfile";
 import { isScreenShareReconfiguring, LiveKitScreenShareUpdater } from "../webrtc/livekitScreenShareUpdate";
+import { createScreenShareSessionName } from "../webrtc/screenShareSession";
 import {
   isElectron,
   isCapacitor,
@@ -349,7 +350,7 @@ export function useScreenShareToggle(
       (): boolean => !shouldCancel() && screenUpdaterRef.current === updater && useVoiceStore.getState().isStreaming
         && useVoiceStore.getState().currentVoiceChannelId === channelId,
       { settings: { ...state, screenShareQuality: q, screenShareFps: fps },
-        publish: { ...opts.screenSharePublish, source: Track.Source.ScreenShare, stream: track.publishOptions?.stream },
+        publish: { ...opts.screenSharePublish, source: Track.Source.ScreenShare, stream: track.publishOptions?.stream, name: track.publishOptions?.name },
         contentHint: opts.screenShareCapture.contentHint, display: displayRef.current });
     screenUpdaterRef.current = updater;
     track.mediaStreamTrack.addEventListener("ended", () => {
@@ -403,6 +404,8 @@ export function useScreenShareToggle(
   ): Promise<void> {
     if (shouldCancel()) return;
     const streamName = `screenshare-${crypto.randomUUID()}`;
+    const sessionName = branch === "electron-audio" && /Windows/i.test(navigator.userAgent)
+      ? createScreenShareSessionName() : undefined;
     // Diagnostic — record the publish attempt with every input that
     // could influence the encode path. Captured BEFORE the branch so a
     // crash mid-branch still has the attempt row to correlate against.
@@ -458,7 +461,7 @@ export function useScreenShareToggle(
       nativeControllerRef.current = controller;
       await controller.start(shouldCancel);
     } else {
-      await desktopController().start(branch, ssq, ssFps, streamName, attemptStart, ss.screenShareAudio, shouldCancel);
+      await desktopController().start(branch, ssq, ssFps, streamName, attemptStart, ss.screenShareAudio, shouldCancel, sessionName);
     }
   }
 

@@ -6,7 +6,9 @@ import type { VoiceState, VoiceStateUpdateData } from "../../types";
 
 function store() {
   return createStore<VoiceStore>()((...args) => ({
-    voiceStates: {}, screenShareViewers: {}, ...createVoiceWsSlice(...args),
+    voiceStates: {}, screenShareViewers: {}, watchingScreenShares: {}, watchingScreenShareSessions: {},
+    screenShareQualityGradeByPublisher: {}, screenShareQualityHistoryByPublisher: {}, currentVoiceChannelId: null,
+    ...createVoiceWsSlice(...args),
   }) as VoiceStore);
 }
 const person = (patch: Partial<VoiceState> = {}): VoiceState => ({
