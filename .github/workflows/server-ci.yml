@@ -373,7 +373,7 @@ jobs:
       # (go-jose JWE panic, reachable via the LiveKit webhook handler).
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
         working-directory: server
 
@@ -387,7 +387,7 @@ jobs:
       - name: gosec
         continue-on-error: true
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
           gosec ./...
         working-directory: server
 
@@ -407,7 +407,7 @@ jobs:
           cache-dependency-path: client/package-lock.json
 
       - name: Install deps
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: client
 
       - name: ESLint
@@ -490,11 +490,11 @@ jobs:
       # Playwright builds and serves the production client when
       # HICHAT_E2E_PRODUCTION_CLIENT=1 is set on the test steps below.
       - name: Install client deps
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: client
 
       - name: Install e2e deps
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: e2e
 
       - name: Verify disposable E2E isolation guards
@@ -607,7 +607,7 @@ jobs:
       # test scripts don't need the client's transitive tree, but they
       # do need typescript from the root devDependencies.
       - name: Install root deps
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Load profile contract tests
         run: node --experimental-vm-modules --test loadtest/*.test.mjs
@@ -621,7 +621,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - run: python3 -m pip install huggingface_hub==1.26.0
+      - run: 'python3 -m pip install --only-binary=:all: huggingface_hub==1.26.0'
       - name: Source encoding and Python tool regressions
         run: |
           python3 scripts/check-text-encoding.py
