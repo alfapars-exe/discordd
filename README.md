@@ -106,7 +106,7 @@ Popular communication platforms are increasingly demanding government-issued IDs
 | Layer | Technology |
 |-------|-----------|
 | Backend | Go (net/http + gorilla/websocket) |
-| Frontend | React + TypeScript + Vite + Tailwind CSS |
+| Frontend | React + TypeScript + Vite + CSS |
 | Desktop | Electron (Windows, macOS, Linux) |
 | State | Zustand |
 | Voice/Video | LiveKit (self-hosted SFU) with SFrame E2EE |
@@ -393,7 +393,7 @@ Set `BACKUP_FORCE_RESTORE=1` in the Space's secrets and restart. The current DB 
 
 ### Prerequisites
 
-- Go 1.22+
+- Go 1.26.12+
 - Node.js 22+
 - npm
 - LiveKit Server (for voice/video — see below)

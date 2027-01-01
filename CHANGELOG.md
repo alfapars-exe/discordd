@@ -1,4 +1,4 @@
-# CHANGELOG — SECURE-CODING.md
+# Changelog
 
 ## 2.11.136 - 2026-12-31
 

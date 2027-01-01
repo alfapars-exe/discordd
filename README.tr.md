@@ -95,11 +95,11 @@ Populer iletisim platformlari kullanicilarindan giderek daha fazla resmi kimlik 
 | Katman | Teknoloji |
 |--------|-----------|
 | Backend | Go (net/http + gorilla/websocket) |
-| Frontend | React + TypeScript + Vite + Tailwind CSS |
+| Frontend | React + TypeScript + Vite + CSS |
 | Masaustu | Electron (Windows, macOS, Linux) |
 | State | Zustand |
 | Ses/Video | LiveKit (self-hosted SFU), SFrame E2EE ile |
-| Veritabani | SQLite (modernc.org/sqlite, saf Go), FTS5 trigram arama |
+| Veritabani | Dogrulanmis karsilikli TLS ile PostgreSQL 18; SQLite yalniz cevrimdisi ice aktarma icin |
 | Kimlik Dogrulama | JWT (access + refresh token) |
 | E2EE | Signal Protokolu (X3DH + Double Ratchet), Sender Key, `@noble/curves` |
 
@@ -382,7 +382,7 @@ Space secrets'ina `BACKUP_FORCE_RESTORE=1` ekle ve restart et. Mevcut DB son sna
 
 ### Onkokullar
 
-- Go 1.22+
+- Go 1.26.12+
 - Node.js 22+
 - npm
 - LiveKit Server (ses/video icin — asagiya bak)
