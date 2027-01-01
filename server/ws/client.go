@@ -215,11 +215,18 @@ func (c *Client) WritePump() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				err := c.validateSession(ctx, c.userID, c.sessionID)
 				cancel()
-				if err != nil {
-					if errors.Is(err, pkg.ErrUnauthorized) {
-						_ = c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "session_revoked"), time.Now().Add(writeWait))
-					}
+				if errors.Is(err, pkg.ErrUnauthorized) {
+					_ = c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "session_revoked"), time.Now().Add(writeWait))
 					return
+				}
+				// A transient lookup failure (DB timeout, pool wait) is not a
+				// revocation. Dropping the socket here made every connected
+				// user reconnect on a slow DB tick, and a streamer's WS drop
+				// cleared is_streaming for all of their viewers. Keep the
+				// connection; the next tick re-checks, and explicit revokes
+				// also close sockets directly via Hub.DisconnectSession.
+				if err != nil {
+					dispatchLogger.Warn("session check failed; keeping connection", "user_id", c.userID, "err", pkg.ErrText(err))
 				}
 			}
 			// Protocol keepalive — see the pingPeriod comment. A failed ping

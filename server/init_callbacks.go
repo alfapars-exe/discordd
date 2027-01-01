@@ -83,12 +83,24 @@ func registerHubCallbacks(
 	// between the disconnect callback (schedules) and the first-connect
 	// callback (cancels on reconnect).
 	presenceDebouncer := newPresenceOfflineDebouncer(presenceOfflineGrace)
+	// streamingDebouncer delays the is_streaming clear on WS disconnect the
+	// same way, so a sharer's brief WS blip doesn't close every viewer's
+	// watch view. See streaming_disconnect.go.
+	streamingDebouncer := newPresenceOfflineDebouncer(streamingDisconnectGrace)
 
 	// ─── Presence Callbacks ───
 
-	hub.OnUserFirstConnect(userFirstConnectCallback(hub, userRepo, presenceDebouncer, onlineFriendNotifier))
+	firstConnect := userFirstConnectCallback(hub, userRepo, presenceDebouncer, onlineFriendNotifier)
+	hub.OnUserFirstConnect(func(userID, sessionID string) {
+		streamingDebouncer.cancel(userID)
+		firstConnect(userID, sessionID)
+	})
 
-	hub.OnUserFullyDisconnected(userFullyDisconnectedCallback(hub, userRepo, voiceService, p2pCallService, presenceDebouncer, onlineFriendNotifier))
+	fullyDisconnected := userFullyDisconnectedCallback(hub, userRepo, p2pCallService, presenceDebouncer, onlineFriendNotifier)
+	hub.OnUserFullyDisconnected(func(userID, sessionID string) {
+		scheduleStreamingClear(streamingDebouncer, voiceService, userID)
+		fullyDisconnected(userID, sessionID)
+	})
 
 	hub.OnPresenceManualUpdate(presenceUpdateCallback(hub, userRepo, onlineFriendNotifier))
 	stopGameActivity := func() {}
@@ -116,6 +128,7 @@ func registerHubCallbacks(
 
 	return func() {
 		presenceDebouncer.stopAll()
+		streamingDebouncer.stopAll()
 		stopGameActivity()
 		stopVoiceActivity()
 	}
@@ -208,16 +221,11 @@ func userFirstConnectCallback(hub ws.EventPublisher, userRepo repository.UserRep
 // userFirstConnectCallback's debouncer.cancel call) suppresses it entirely.
 // See presence_debounce.go's doc comment for the root cause this fixes.
 //
-// The voice/P2P cleanup below stays synchronous and un-debounced — deliberately
-// unchanged from the pre-fix behavior. Both are tied to the WS connection
-// itself (the publishing browser tab, the live P2P signaling channel), not to
-// presence, and a reconnect re-asserts voice state explicitly
-// (voice_state_update_request) rather than relying on stale server-side state
-// surviving the grace window.
+// The P2P cleanup below stays synchronous and un-debounced: it is tied to the
+// live P2P signaling channel on this WS, not to presence.
 func userFullyDisconnectedCallback(
 	hub ws.EventPublisher,
 	userRepo repository.UserRepository,
-	voiceService services.VoiceService,
 	p2pCallService services.P2PCallService,
 	debouncer *presenceOfflineDebouncer,
 	onlineFriendNotifiers ...services.OnlineFriendPresenceNotifier,
@@ -234,21 +242,10 @@ func userFullyDisconnectedCallback(
 		// LiveKit connection is separate; WS may reconnect shortly.
 		// Cleaned by explicit voice_leave or orphan cleanup sweep.
 
-		// is_streaming, however, IS cleared on full disconnect: the screen
-		// share publisher and the WS share the same browser tab, so when
-		// the WS dies the publishing track is gone too. Leaving the flag
-		// stale for the 35 s orphan grace gave viewers a "Ramses is
-		// streaming" indicator with no track to back it — UI would flip
-		// to compact strip mode showing only a blank video area. If the
-		// user reconnects within grace and is still publishing locally,
-		// the client re-asserts via voice_state_update_request on the new
-		// WS.
-		if vState := voiceService.GetUserVoiceState(userID); vState != nil && vState.IsStreaming {
-			falseVal := false
-			if updErr := voiceService.UpdateState(userID, nil, nil, &falseVal); updErr != nil {
-				hubLogger.Error("failed to clear streaming on disconnect", "area", "voice", "user_id", userID, "err", pkg.ErrText(updErr))
-			}
-		}
+		// is_streaming is cleared separately, after streamingDisconnectGrace,
+		// by scheduleStreamingClear (wired in registerHubCallbacks). A
+		// dropped WS often leaves the LiveKit publish alive, and clearing
+		// the flag immediately kicked every viewer out of the stream.
 
 		p2pCallService.HandleDisconnect(userID)
 	}

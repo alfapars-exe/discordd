@@ -1,12 +1,17 @@
 package ws
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/argeinfina/hichat/pkg"
 	"github.com/gorilla/websocket"
 )
 
@@ -52,7 +57,7 @@ func TestDeliverFullBufferStillQueuesUnregister(t *testing.T) {
 // Client with running Read/Write pumps registered on h, the test keeps the
 // dialer side. pongWait/pingPeriod are package VARS precisely so this test
 // can shrink multi-second timing into milliseconds.
-func dialTestClient(t *testing.T, h *Hub) (*websocket.Conn, *Client) {
+func dialTestClient(t *testing.T, h *Hub, configure ...func(*Client)) (*websocket.Conn, *Client) {
 	t.Helper()
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -64,6 +69,9 @@ func dialTestClient(t *testing.T, h *Hub) (*websocket.Conn, *Client) {
 			return
 		}
 		c := &Client{hub: h, conn: conn, userID: "u1", send: make(chan []byte, 8), done: make(chan struct{})}
+		for _, fn := range configure {
+			fn(c)
+		}
 		h.addClient(c)
 		go c.WritePump()
 		go c.ReadPump()
@@ -172,5 +180,69 @@ func TestKeepalive_DeadPeerIsDetected(t *testing.T) {
 			t.Fatal("silent peer was never disconnected (dead socket lingered)")
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+}
+
+// TestKeepalive_TransientSessionCheckErrorKeepsConnection: a session lookup
+// that fails for a non-auth reason (DB timeout) must not drop the socket.
+// Dropping it cleared a streamer's is_streaming and kicked their viewers.
+func TestKeepalive_TransientSessionCheckErrorKeepsConnection(t *testing.T) {
+	withShortKeepalive(t, 500*time.Millisecond, 50*time.Millisecond)
+
+	h := NewHub()
+	go h.Run()
+
+	var checks atomic.Int32
+	peer, c := dialTestClient(t, h, func(c *Client) {
+		c.validateSession = func(context.Context, string, string) error {
+			checks.Add(1)
+			return errors.New("db: context deadline exceeded")
+		}
+	})
+	go func() {
+		for {
+			if _, _, err := peer.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(6 * pingPeriod)
+
+	if checks.Load() < 2 {
+		t.Fatalf("session checks=%d, want repeated checks", checks.Load())
+	}
+	select {
+	case <-c.done:
+		t.Fatal("transient session-check error dropped the connection")
+	default:
+	}
+}
+
+// TestKeepalive_RevokedSessionClosesWith4001: a real revocation still closes
+// the socket with the session_revoked close code.
+func TestKeepalive_RevokedSessionClosesWith4001(t *testing.T) {
+	withShortKeepalive(t, 500*time.Millisecond, 50*time.Millisecond)
+
+	h := NewHub()
+	go h.Run()
+
+	peer, _ := dialTestClient(t, h, func(c *Client) {
+		c.validateSession = func(context.Context, string, string) error {
+			return fmt.Errorf("%w: session revoked or expired", pkg.ErrUnauthorized)
+		}
+	})
+
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, _, err := peer.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closeErr *websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != 4001 {
+			t.Fatalf("expected close 4001, got %v", err)
+		}
+		return
 	}
 }

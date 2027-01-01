@@ -50,6 +50,32 @@ export type ScreenShareQualityHistoryPoint = {
 /** Keep about a minute of history so the tooltip can render a short trend. */
 export const SCREEN_SHARE_HISTORY_WINDOW_MS = 60_000;
 
+/**
+ * How long a viewer keeps watching a streamer whose LiveKit track vanished
+ * while the WS voice state still says they are streaming. Covers a sharer's
+ * live quality/codec republish (new track SID) and a LiveKit reconnect on
+ * either side; the existing subscription paths resubscribe the returning
+ * track because the watch entry is still present.
+ */
+export const SCREEN_SHARE_WATCH_GRACE_MS = 15_000;
+
+// Module scope: VoiceStateManager (and its LiveKit listeners) unmounts during
+// a reconnect, so the grace timer must outlive any component.
+const pendingWatchRemovals = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelPendingWatchRemoval(userId: string) {
+  const timer = pendingWatchRemovals.get(userId);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  pendingWatchRemovals.delete(userId);
+}
+
+/** Test hook: drop every pending grace timer. */
+export function resetPendingWatchRemovals() {
+  for (const timer of pendingWatchRemovals.values()) clearTimeout(timer);
+  pendingWatchRemovals.clear();
+}
+
 export type VoiceScreenShareSlice = {
   /** streamer user IDs we're actively subscribed to */
   watchingScreenShares: Record<string, boolean>;
@@ -93,6 +119,12 @@ export type VoiceScreenShareSlice = {
   focusScreenShare: (userId: string) => void;
   /** Clear watch state for a streamer who has stopped sharing or disconnected. */
   removeWatchScreenShare: (userId: string) => void;
+  /**
+   * The streamer's LiveKit track or participant disappeared. Keep the watch
+   * for SCREEN_SHARE_WATCH_GRACE_MS and clear it only if, by then, the WS
+   * voice state no longer shows them streaming in our channel.
+   */
+  deferWatchRemoval: (userId: string) => void;
   /** Called by the receiver-stats hook each cycle. */
   setScreenShareQualityGrade: (publisherId: string, quality: ScreenShareQualityGrade) => void;
   /** Drop a publisher's quality entry (called on Unsubscribe / Disconnect). */
@@ -119,6 +151,7 @@ export const createVoiceScreenShareSlice: StateCreator<
   screenShareQualityHistoryByPublisher: {},
 
   toggleWatchScreenShare: (userId: string) => {
+    cancelPendingWatchRemoval(userId);
     const { watchingScreenShares, _wsSend } = get();
     const isWatching = watchingScreenShares[userId] ?? false;
 
@@ -141,11 +174,26 @@ export const createVoiceScreenShareSlice: StateCreator<
   },
 
   removeWatchScreenShare: (userId: string) => {
+    cancelPendingWatchRemoval(userId);
     const { watchingScreenShares } = get();
     if (!watchingScreenShares[userId]) return;
     const next = { ...watchingScreenShares };
     delete next[userId];
     set({ watchingScreenShares: next });
+  },
+
+  deferWatchRemoval: (userId: string) => {
+    if (!get().watchingScreenShares[userId]) return;
+    cancelPendingWatchRemoval(userId);
+    pendingWatchRemovals.set(userId, setTimeout(() => {
+      pendingWatchRemovals.delete(userId);
+      const { currentVoiceChannelId, voiceStates } = get();
+      const stillStreaming = !!currentVoiceChannelId && !!voiceStates[currentVoiceChannelId]
+        ?.some((s) => s.user_id === userId && s.is_streaming);
+      if (stillStreaming) return;
+      get().removeWatchScreenShare(userId);
+      get().clearScreenShareQualityGrade(userId);
+    }, SCREEN_SHARE_WATCH_GRACE_MS));
   },
 
   setScreenShareQualityGrade: (publisherId, quality) => {
@@ -209,6 +257,7 @@ export const createVoiceScreenShareSlice: StateCreator<
     const watchingIds = Object.keys(watchingScreenShares);
 
     if (watchingIds.length === 1 && watchingScreenShares[userId]) return;
+    for (const id of watchingIds) cancelPendingWatchRemoval(id);
 
     if (_wsSend) {
       for (const id of watchingIds) {

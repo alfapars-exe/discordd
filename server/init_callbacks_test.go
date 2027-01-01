@@ -34,10 +34,6 @@ func (s *onlineFriendNotifierSpy) ObserveOffline(userID string) {
 	}
 }
 
-type callbackVoiceStub struct{ services.VoiceService }
-
-func (*callbackVoiceStub) GetUserVoiceState(string) *models.VoiceState { return nil }
-
 type callbackP2PStub struct {
 	services.P2PCallService
 	handled int
@@ -146,7 +142,7 @@ func TestUserFullyDisconnectedCallbackDoesNotClearHubOwnedInvisibleFlag(t *testi
 	defer debouncer.stopAll()
 	p2p := &callbackP2PStub{}
 
-	userFullyDisconnectedCallback(hub, &testutil.MockUserRepo{}, &callbackVoiceStub{}, p2p, debouncer)("user-1", "")
+	userFullyDisconnectedCallback(hub, &testutil.MockUserRepo{}, p2p, debouncer)("user-1", "")
 
 	if setInvisibleCalls != 0 {
 		t.Fatalf("async disconnect callback mutated Hub-owned visibility %d times", setInvisibleCalls)

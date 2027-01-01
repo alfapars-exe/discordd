@@ -62,11 +62,15 @@ export async function handleVoiceEvent(
       // for iOS native "_ss" sub-participants whose lifecycle is separate.
       // Without this, watchingScreenShares retains the stale entry and
       // VoiceParticipantGrid stays stuck in compact-strip mode.
+      //
+      // Immediate on purpose: the server delays the is_streaming=false it
+      // derives from a dropped WS by a reconnect grace, so this signal is a
+      // real stop. Transient LiveKit-only drops are deferred in
+      // useTrackSubscriptions instead.
       if (
         isSameChannel &&
-        voiceData.action === "update" &&
-        prevStreaming &&
-        !voiceData.is_streaming
+        ((voiceData.action === "update" && prevStreaming && !voiceData.is_streaming) ||
+          voiceData.action === "leave")
       ) {
         voiceState.removeWatchScreenShare(voiceData.user_id);
         voiceState.clearScreenShareQualityGrade(voiceData.user_id);

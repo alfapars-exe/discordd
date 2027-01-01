@@ -196,6 +196,26 @@ describe("handleVoiceEvent — voice_state_update stream-stop cleanup", () => {
 
     expect(useVoiceStore.getState().watchingScreenShares.streamer1).toBe(true);
   });
+
+  it("clears at once when the watched streamer leaves our channel", async () => {
+    useVoiceStore.setState({
+      currentVoiceChannelId: "ch1",
+      voiceStates: {
+        ch1: [{ ...baseStateUpdate, is_streaming: true }],
+      },
+      watchingScreenShares: { streamer1: true },
+    });
+
+    await handleVoiceEvent(
+      {
+        op: "voice_state_update",
+        d: { ...baseStateUpdate, action: "leave", is_streaming: true },
+      },
+      ctx,
+    );
+
+    expect(useVoiceStore.getState().watchingScreenShares.streamer1).toBeUndefined();
+  });
 });
 
 describe("self channel notification ownership", () => {

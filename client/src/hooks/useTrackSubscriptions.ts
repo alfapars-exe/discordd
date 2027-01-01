@@ -188,6 +188,11 @@ export function useTrackSubscriptions(room: Room): void {
   }, [room]);
 
   // Effect 4: clean up watch state when a remote stops sharing or leaves.
+  // LiveKit also fires these while the sharer is still live: a live quality
+  // change republishes the track under a new SID, and a reconnect on either
+  // side tears down and recreates remote participants. Defer the removal so
+  // the returning publication is resubscribed by Effect 1 / Effect 3.5; a
+  // real stop is cleared at once by the WS is_streaming=false handler.
   useEffect(() => {
     function handleRemoteTrackUnpublished(
       publication: RemoteTrackPublication,
@@ -196,13 +201,13 @@ export function useTrackSubscriptions(room: Room): void {
       if (publication.source !== Track.Source.ScreenShare) return;
       useVoiceStore
         .getState()
-        .removeWatchScreenShare(resolveUserId(participant.identity));
+        .deferWatchRemoval(resolveUserId(participant.identity));
     }
 
     function handleParticipantDisconnected(participant: RemoteParticipant) {
       useVoiceStore
         .getState()
-        .removeWatchScreenShare(resolveUserId(participant.identity));
+        .deferWatchRemoval(resolveUserId(participant.identity));
     }
 
     room.on(RoomEvent.TrackUnpublished, handleRemoteTrackUnpublished);
