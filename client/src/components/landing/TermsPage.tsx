@@ -8,24 +8,27 @@ import "../../styles/landing.css";
 function TermsPage() {
   const { t, i18n } = useTranslation("terms");
 
-  function toggleLang() {
-    const next: Language = i18n.language === "tr" ? "en" : "tr";
-    void changeLanguage(next);
-  }
+  const currentLang: Language = i18n.language?.startsWith("tr") ? "tr" : "en";
 
   return (
     <div className="landing-page">
-      <div className="lp-scroll-wrap">
+      <div className="lp-content">
         {/* Nav */}
         <nav className="lp-nav">
           <Link className="lp-nav-left" to="/" style={{ color: "inherit", textDecoration: "none" }}>
             <img src="/hlogo.png" alt="HiChat!" className="lp-nav-logo-img" />
             <span className="lp-nav-brand">{t("appName", { ns: "common" })}</span>
           </Link>
-          <div className="lp-nav-right">
-            <button className="lp-lang-toggle" onClick={toggleLang}>
-              {i18n.language === "tr" ? "EN" : "TR"}
-            </button>
+          <div className="lp-nav-lang">
+            {(["en", "tr"] as const).map((l) => (
+              <button
+                key={l}
+                className={`lp-nav-lang-btn${currentLang === l ? " lp-nav-lang-btn--active" : ""}`}
+                onClick={() => void changeLanguage(l)}
+              >
+                {l.toUpperCase()}
+              </button>
+            ))}
           </div>
         </nav>
 
