@@ -55,7 +55,7 @@ try {
     $bridgeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
     Write-Host "The bridge $bridgeVersion is installed."
 
-    node $probe start $exe $marker $log
+    node $probe $exe $marker $log
     if ($LASTEXITCODE -ne 0) { throw 'The bridge did not start the move.' }
 
     $seen = ''
@@ -75,15 +75,28 @@ try {
     if (Get-ChildItem -LiteralPath "$oldProfile.moved" -Filter 'desktop-move.bin*') { throw 'The export was left behind.' }
     Write-Host "Version $newVersion took over; the old profile is set aside."
 
-    # A second start, as the person would do it, with a way to look inside.
-    Get-Process -Name 'HiChat' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+    # A second start, as the person would do it.
+    $running = { Get-Process -Name 'HiChat' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } }
+    & $running | Stop-Process -Force
     Start-Sleep -Seconds 3
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9333'
     Start-Process -FilePath $exe
-    Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-    node $probe read 9333 $marker
-    if ($LASTEXITCODE -ne 0) { throw 'The data did not arrive.' }
+    Start-Sleep -Seconds 15
+    if (-not (& $running)) { throw 'The new program ended by itself.' }
     if ((Get-MoveState) -ne 'done') { throw 'The second start began the move again.' }
+    & $running | Stop-Process -Force
+    Start-Sleep -Seconds 3
+
+    # The released program lets nobody look inside, so its files are read. The
+    # import itself has compared every value with the export already.
+    foreach ($store in @('Local Storage', 'IndexedDB')) {
+        $files = Get-ChildItem -LiteralPath (Join-Path $newHome 'WebView2') -Recurse -File |
+            Where-Object { $_.FullName -like "*\$store\*" }
+        $holding = @($files | Where-Object {
+            [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($_.FullName)).Replace("`0", '').Contains($marker)
+        })
+        if ($holding.Count -eq 0) { throw "The data did not arrive: $store ($(@($files).Count) files)." }
+        Write-Host "The data of the Electron version is in the new $store."
+    }
     Write-Host 'The move from Electron passed on a clean Windows.'
 } catch {
     Write-Host '--- server'; Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
