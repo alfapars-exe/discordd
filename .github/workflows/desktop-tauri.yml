@@ -63,3 +63,78 @@ jobs:
           node node_modules/electron/install.js
           node crates/desktop/e2e/move.mjs
           node --test scripts/tauri-installer.test.mjs
+
+  # Both installers on a Windows that has never seen HiChat. By hand only:
+  # it builds everything twice. The artifact is the kit for a trial by a
+  # person; its updates come from 127.0.0.1, it is not a release.
+  clean-windows:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix client --ignore-scripts
+      - run: npm ci --prefix e2e --ignore-scripts
+      - run: npm run build --prefix client
+      # Flags as in build-desktop.yml.
+      - name: Compile the native helpers
+        shell: cmd
+        run: |
+          cl.exe /EHsc /O2 /W3 /GS /sdl /guard:cf native\audio-capture.cpp /Fe:native\audio-capture.exe ole32.lib mmdevapi.lib /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF || exit /b 1
+          cl.exe /nologo /std:c++17 /EHsc /O2 /W3 /WX /GS /sdl /guard:cf /DUNICODE /D_UNICODE native\game-window.cpp /Fe:native\game-window.exe user32.lib /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF
+      - name: Build the bridge
+        run: |
+          npx --no-install tsc -p electron/tsconfig.json
+          if ($LASTEXITCODE) { exit 1 }
+          npx --no-install electron-builder --win nsis --publish never "-c.extraMetadata.desktopBridge=true" "-c.publish.url=http://127.0.0.1:8791/"
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory trial/desktop | Out-Null
+          Move-Item release/hichat-setup.exe trial/bridge-setup.exe
+          Move-Item release/latest.yml trial/latest.yml
+      # One version higher, or the bridge would not take it. No update key:
+      # nothing built here may ever be updated from the real address.
+      - name: Build the new installer
+        run: |
+          npm version patch --no-git-tag-version
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/build-tauri-installer.mjs --unconfigured
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item release/desktop/hichat-setup.exe, release/desktop/latest.yml trial/desktop/
+          Copy-Item scripts/serve-desktop-trial.ps1 trial/
+          git checkout -- package.json package-lock.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: clean-windows-trial
+          path: trial
+          if-no-files-found: error
+          retention-days: 3
+      # The release people have now, and the new installer over it.
+      - name: Install over the released version and uninstall
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          gh release download "v$version" --pattern hichat-setup.exe --dir "$env:RUNNER_TEMP/released"
+          if ($LASTEXITCODE) { exit 1 }
+          ./scripts/verify-windows-upgrade.ps1 -CurrentInstaller "$env:RUNNER_TEMP/released/hichat-setup.exe" -PreviousVersion "2.11.135" -TauriInstaller trial/desktop/hichat-setup.exe
+      - name: Put aside what that left
+        run: |
+          foreach ($folder in "$env:APPDATA/HiChat!", "$env:LOCALAPPDATA/net.hichat.app") {
+            if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+          }
+      - name: Move from Electron with its data
+        run: ./scripts/verify-desktop-move.ps1 -Trial trial

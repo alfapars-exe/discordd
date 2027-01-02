@@ -144,6 +144,12 @@ the script therefore packs in a container with Wine.
 `scripts/verify-windows-upgrade.ps1 -TauriInstaller <file>` installs Electron
 and then Tauri over it. It runs on a GitHub-hosted runner only.
 
+`scripts/verify-desktop-move.ps1` goes the whole way with data: it installs a
+bridge, which finds, downloads and starts the new installer by itself, and then
+looks for the data in the new program. Both run in the `clean-windows` job of
+`desktop-tauri.yml`, started by hand. Its artifact is a kit for a trial by a
+person; `serve-desktop-trial.ps1` in it plays the release address.
+
 ## Order of a release
 
 1. Key made, public half committed.
