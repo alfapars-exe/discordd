@@ -1,100 +1,20 @@
-/** PrivacyPage — Public privacy policy page. Reuses landing page styling. */
+/** PrivacyPage — Public privacy policy page. */
 
-import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
-import { changeLanguage, type Language } from "../../i18n";
-import "../../styles/landing.css";
+import LegalPageLayout, { type LegalSection } from "./LegalPageLayout";
+
+const SECTIONS: LegalSection[] = [
+  ["introTitle", "introDesc"],
+  ["dataCollectedTitle", null, "dataItem1", "dataItem2", "dataItem3", "dataItem4"],
+  ["dataUsageTitle", "dataUsageDesc", "usageItem1", "usageItem2", "usageItem3"],
+  ["noTrackingTitle", "noTrackingDesc"],
+  ["dataSharingTitle", "dataSharingDesc"],
+  ["selfHostTitle", "selfHostDesc"],
+  ["deletionTitle", "deletionDesc"],
+  ["contactTitle", "contactDesc"],
+];
 
 function PrivacyPage() {
-  const { t, i18n } = useTranslation("privacy");
-
-  function toggleLang() {
-    const next: Language = i18n.language === "tr" ? "en" : "tr";
-    void changeLanguage(next);
-  }
-
-  return (
-    <div className="landing-page">
-      <div className="lp-scroll-wrap">
-        {/* Nav */}
-        <nav className="lp-nav">
-          <Link className="lp-nav-left" to="/" style={{ color: "inherit", textDecoration: "none" }}>
-            <img src="/hlogo.png" alt="HiChat!" className="lp-nav-logo-img" />
-            <span className="lp-nav-brand">{t("appName", { ns: "common" })}</span>
-          </Link>
-          <div className="lp-nav-right">
-            <button className="lp-lang-toggle" onClick={toggleLang}>
-              {i18n.language === "tr" ? "EN" : "TR"}
-            </button>
-          </div>
-        </nav>
-
-        {/* Content */}
-        <main className="privacy-content">
-          <h1>{t("title")}</h1>
-          <p className="privacy-updated">{t("lastUpdated")}</p>
-
-          <section>
-            <h2>{t("introTitle")}</h2>
-            <p>{t("introDesc")}</p>
-          </section>
-
-          <section>
-            <h2>{t("dataCollectedTitle")}</h2>
-            <ul>
-              <li>{t("dataItem1")}</li>
-              <li>{t("dataItem2")}</li>
-              <li>{t("dataItem3")}</li>
-              <li>{t("dataItem4")}</li>
-            </ul>
-          </section>
-
-          <section>
-            <h2>{t("dataUsageTitle")}</h2>
-            <p>{t("dataUsageDesc")}</p>
-            <ul>
-              <li>{t("usageItem1")}</li>
-              <li>{t("usageItem2")}</li>
-              <li>{t("usageItem3")}</li>
-            </ul>
-          </section>
-
-          <section>
-            <h2>{t("noTrackingTitle")}</h2>
-            <p>{t("noTrackingDesc")}</p>
-          </section>
-
-          <section>
-            <h2>{t("dataSharingTitle")}</h2>
-            <p>{t("dataSharingDesc")}</p>
-          </section>
-
-          <section>
-            <h2>{t("selfHostTitle")}</h2>
-            <p>{t("selfHostDesc")}</p>
-          </section>
-
-          <section>
-            <h2>{t("deletionTitle")}</h2>
-            <p>{t("deletionDesc")}</p>
-          </section>
-
-          <section>
-            <h2>{t("contactTitle")}</h2>
-            <p>{t("contactDesc")}</p>
-          </section>
-        </main>
-
-        {/* Footer */}
-        <footer className="lp-footer">
-          <div className="lp-footer-left">
-            <img src="/hlogo.png" alt="HiChat!" className="lp-footer-logo-img" />
-            <span className="lp-footer-copy">{t("footerCopy")}</span>
-          </div>
-        </footer>
-      </div>
-    </div>
-  );
+  return <LegalPageLayout ns="privacy" sections={SECTIONS} />;
 }
 
 export default PrivacyPage;

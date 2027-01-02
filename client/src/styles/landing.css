@@ -216,6 +216,13 @@ body:has(.landing-page) #root { overflow-y: auto !important; height: auto !impor
   border-radius: 16px;
   box-shadow: 0 8px 32px rgba(0,0,0,0.45), var(--lp-panel-inset);
 }
+/* Legal pages: logo + brand as one home link, pushes the language switch right */
+.lp-nav-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-right: auto;
+}
 .lp-nav-logo-img {
   width: 34px; height: 34px;
   border-radius: 9px;
@@ -1112,7 +1119,7 @@ body:has(.landing-page) #root { overflow-y: auto !important; height: auto !impor
 }
 .privacy-updated {
   font-size: 14px;
-  color: var(--lp-text-dim);
+  color: var(--lp-text-muted);
   margin-bottom: 40px;
 }
 .privacy-content section {
@@ -1163,6 +1170,9 @@ body:has(.landing-page) #root { overflow-y: auto !important; height: auto !impor
     font-size: 13px;
     margin-left: 8px;
   }
+
+  /* ── Legal pages ── */
+  .privacy-content { max-width: 100%; }
 
   /* ── Hero ── */
   .lp-hero {
